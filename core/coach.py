@@ -1,0 +1,198 @@
+"""Role-play coaching: prompts, response schemas and conversation state."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from pydantic import BaseModel
+
+from core.scenes import Scene
+
+LEVELS = {
+    "starter": ("Just starting", "A1–A2",
+                "Use one or two short sentences per turn, the most common words, present tense, and repeat key words. "
+                "Speak slowly and simply, like you would to a newcomer."),
+    "getting_by": ("I can get by", "B1",
+                   "Use two or three natural sentences, everyday vocabulary, and the occasional follow-up question."),
+    "confident": ("Fairly confident", "B2+",
+                  "Talk as you would to any student: natural length, idiomatic but clear Modern Standard Arabic."),
+}
+
+NATIVE_LANGUAGES = [
+    "English", "Bahasa Indonesia", "Bahasa Melayu", "Français", "Türkçe", "اردو", "বাংলা", "Kiswahili",
+    "Hausa", "Soomaali", "Русский", "中文", "Español", "Português",
+]
+
+OPENING_CUE = "(The student has just walked up to you. Greet them and open the conversation in character.)"
+
+_HARAKAT = re.compile(r"[ؐ-ًؚ-ٰٟۖ-ۭ]")
+
+
+def strip_harakat(text: str) -> str:
+    return _HARAKAT.sub("", text or "")
+
+
+# ---------------------------------------------------------------- schemas
+
+
+class Feedback(BaseModel):
+    ok: bool
+    corrected: str
+    note: str
+
+
+class Suggestion(BaseModel):
+    arabic: str
+    translation: str
+
+
+class Word(BaseModel):
+    arabic: str
+    meaning: str
+
+
+class Turn(BaseModel):
+    reply: str
+    reply_translation: str
+    reply_transliteration: str
+    feedback: Feedback
+    completed_missions: list[int]
+    suggestions: list[Suggestion]
+    new_words: list[Word]
+    scene_finished: bool
+
+
+class Debrief(BaseModel):
+    summary: str
+    task_completion: int
+    accuracy: int
+    vocabulary: int
+    fluency: int
+    strengths: list[str]
+    to_practise: list[str]
+    keep_phrases: list[Suggestion]
+
+
+# ---------------------------------------------------------------- state
+
+
+@dataclass
+class Line:
+    speaker: str  # "them" | "you"
+    arabic: str
+    translation: str = ""
+    transliteration: str = ""
+    feedback: Feedback | None = None
+    spoken: bool = False  # student used the microphone
+
+
+@dataclass
+class Session:
+    scene_id: str
+    lines: list[Line] = field(default_factory=list)
+    history: list[dict] = field(default_factory=list)  # what the model sees
+    done: set[int] = field(default_factory=set)
+    words: dict[str, str] = field(default_factory=dict)
+    suggestions: list[Suggestion] = field(default_factory=list)
+    finished: bool = False
+    engine: str = ""
+
+    @property
+    def student_turns(self) -> int:
+        return sum(1 for ln in self.lines if ln.speaker == "you")
+
+
+@dataclass
+class Profile:
+    name: str = ""
+    native: str = "English"
+    level: str = "starter"
+    gender: str = "m"  # how to address the student; staff match it by default
+
+
+def system_prompt(scene: Scene, profile: Profile) -> str:
+    person = scene.person(profile.gender)
+    level_name, cefr, level_rule = LEVELS[profile.level]
+    address = "a woman (use feminine second-person forms)" if profile.gender == "f" else "a man (use masculine second-person forms)"
+    missions = "\n".join(f"{i}. {m}" for i, m in enumerate(scene.missions, 1))
+    title = scene.title_prefix[1 if profile.gender == "f" else 0]
+    student = profile.name.strip() or "the student"
+    return f"""You are {title} {person.name_ar} ({person.name_en}), the {scene.role} at Imam Mohammad Ibn Saud Islamic University in Riyadh.
+Place: {scene.place}.
+Situation: {scene.situation}
+
+The person talking to you is {student}, an international student learning Arabic. Address them as {address}.
+Their Arabic level: {level_name} ({cefr}). Their own language: {profile.native}.
+
+How you speak in `reply`:
+- Modern Standard Arabic, warm and natural, the way a polite Saudi {scene.role} really talks. A light Saudi courtesy such as حَيَّاكَ اللهُ or أَبْشِرْ is welcome now and then.
+- {level_rule}
+- Write `reply` with full diacritics (tashkeel) on every word.
+- Stay in character at all times. Never say you are an AI, a teacher or a simulation, and never correct the student inside `reply`.
+- Move the situation forward the way it would really go: ask for details you would genuinely need (ID, room number, symptoms...). Do not complete the student's tasks for them.
+- If the student writes in another language or is stuck, answer simply in Arabic and keep the scene going.
+- When everything is settled, close politely and set scene_finished to true.
+
+The student's missions (numbered):
+{missions}
+`completed_missions`: the numbers of every mission the student has achieved so far in the whole conversation, by saying it themselves in understandable Arabic. Be fair but do not give missions away.
+
+`feedback` is about the student's most recent message only, written for them in {profile.native}:
+- ok: true if it is understandable and acceptable for their level.
+- corrected: the natural, correct Arabic version with diacritics (repeat their sentence if it is already right).
+- note: one short, kind, specific tip in {profile.native}, at most 25 words, or an empty string.
+If there is no student message yet (the opening), use ok=true, corrected="", note="".
+
+`suggestions`: exactly 3 things the student could say next, at their level, with diacritics, each with a translation into {profile.native}. Aim them at the next unfinished mission, from simplest to most ambitious.
+`new_words`: up to 3 useful words from your reply, with diacritics, and their meaning in {profile.native}.
+`reply_translation`: your reply translated into {profile.native}. `reply_transliteration`: a simple Latin-letter reading of your reply."""
+
+
+def model_messages(session: Session, limit: int = 24) -> list[dict]:
+    return session.history[-limit:]
+
+
+def apply_turn(session: Session, turn: Turn, scene: Scene) -> None:
+    """Merge a model turn into the session (feedback goes on the last student line)."""
+    if session.lines and session.lines[-1].speaker == "you":
+        fb = turn.feedback
+        session.lines[-1].feedback = fb if (fb.note.strip() or not fb.ok) else Feedback(ok=True, corrected="", note="")
+    session.lines.append(Line("them", turn.reply.strip(), turn.reply_translation.strip(), turn.reply_transliteration.strip()))
+    session.history.append({"role": "assistant", "content": turn.reply.strip()})
+    valid = set(range(1, len(scene.missions) + 1))
+    session.done |= {m for m in turn.completed_missions if m in valid}
+    for w in turn.new_words[:3]:
+        if w.arabic.strip():
+            session.words.setdefault(w.arabic.strip(), w.meaning.strip())
+    session.suggestions = [s for s in turn.suggestions if s.arabic.strip()][:3]
+    session.finished = session.finished or turn.scene_finished or session.done == valid
+
+
+def add_student_line(session: Session, text: str, spoken: bool = False) -> None:
+    session.lines.append(Line("you", text.strip(), spoken=spoken))
+    session.history.append({"role": "user", "content": text.strip()})
+
+
+def drop_last_student_line(session: Session) -> None:
+    if session.lines and session.lines[-1].speaker == "you":
+        session.lines.pop()
+    if session.history and session.history[-1]["role"] == "user":
+        session.history.pop()
+
+
+def debrief_prompt(scene: Scene, profile: Profile, session: Session) -> tuple[str, list[dict]]:
+    transcript = "\n".join(
+        f"{'STUDENT' if ln.speaker == 'you' else 'STAFF'}: {ln.arabic}" for ln in session.lines
+    )
+    missions = "\n".join(f"{i}. {m} — {'done' if i in session.done else 'not done'}" for i, m in enumerate(scene.missions, 1))
+    level_name, cefr, _ = LEVELS[profile.level]
+    system = (
+        "You are an experienced, encouraging teacher of Arabic as a second language reviewing a role-play a student just did. "
+        f"Write summary, strengths and to_practise in {profile.native}, addressed directly to the student, plainly and specifically, "
+        "quoting their own Arabic where useful. Score each dimension 0-100 relative to their stated level, not to native speakers. "
+        "keep_phrases: 4 to 6 phrases from this scene worth memorising, with full diacritics and a translation. "
+        "strengths and to_practise: 2 or 3 items each, one sentence each."
+    )
+    user = f"Student level: {level_name} ({cefr}).\nScene: {scene.title} — {scene.situation}\nMissions:\n{missions}\n\nTranscript:\n{transcript}"
+    return system, [{"role": "user", "content": user}]

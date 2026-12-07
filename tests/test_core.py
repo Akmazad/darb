@@ -1,0 +1,201 @@
+import io
+import json
+import wave
+
+import pytest
+
+from core import coach, llm
+from core.scenes import BY_ID, SCENES, phrase
+
+
+# ---------------------------------------------------------------- helpers
+
+
+class FakeResponse:
+    def __init__(self, status=200, payload=None, content=b""):
+        self.status_code = status
+        self._payload = payload
+        self.content = content
+        self.text = json.dumps(payload) if payload is not None else ""
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            import requests
+
+            raise requests.HTTPError(str(self.status_code))
+
+
+def chat_payload(obj) -> dict:
+    return {"choices": [{"message": {"content": json.dumps(obj, ensure_ascii=False)}}]}
+
+
+def wav_bytes(frames: int = 800) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x00" * frames)
+    return buf.getvalue()
+
+
+TURN = {
+    "reply": "أَهْلًا وَسَهْلًا", "reply_translation": "Welcome", "reply_transliteration": "ahlan wa sahlan",
+    "feedback": {"ok": True, "corrected": "", "note": ""}, "completed_missions": [1],
+    "suggestions": [{"arabic": "شُكْرًا", "translation": "Thanks"}], "new_words": [], "scene_finished": False,
+}
+CHAIN = [llm.Provider("Groq", llm.GROQ_BASE, "k", ["m1", "m2"])]
+
+
+# ---------------------------------------------------------------- llm
+
+
+def test_strict_schema_is_strict_and_flat():
+    s = llm._strict_schema(coach.Turn)
+    assert s["additionalProperties"] is False
+    assert set(s["required"]) == set(coach.Turn.model_fields)
+    assert "$ref" not in json.dumps(s) and "$defs" not in s
+    fb = s["properties"]["feedback"]
+    assert fb["additionalProperties"] is False and set(fb["required"]) == {"ok", "corrected", "note"}
+
+
+def test_chat_json_strict_success(monkeypatch):
+    calls = []
+
+    def post(url, headers=None, json=None, timeout=None, **kw):
+        calls.append(json)
+        return FakeResponse(payload=chat_payload(TURN))
+
+    monkeypatch.setattr(llm.requests, "post", post)
+    turn, engine = llm.chat_json(CHAIN, "sys", [{"role": "user", "content": "hi"}], coach.Turn)
+    assert turn.reply == TURN["reply"] and engine == "Groq · m1"
+    assert calls[0]["response_format"]["type"] == "json_schema"
+
+
+def test_chat_json_falls_back_to_json_mode_then_next_model(monkeypatch):
+    seen = []
+
+    def post(url, headers=None, json=None, timeout=None, **kw):
+        seen.append((json["model"], json["response_format"]["type"]))
+        if json["model"] == "m1":
+            return FakeResponse(status=429, payload={})
+        if json["response_format"]["type"] == "json_schema":
+            return FakeResponse(status=400, payload={"error": "schema unsupported"})
+        return FakeResponse(payload={"choices": [{"message": {"content": "```json\n" + __import__("json").dumps(TURN) + "\n```"}}]})
+
+    monkeypatch.setattr(llm.requests, "post", post)
+    turn, engine = llm.chat_json(CHAIN, "sys", [], coach.Turn)
+    assert engine == "Groq · m2"
+    assert seen == [("m1", "json_schema"), ("m2", "json_schema"), ("m2", "json_object")]
+
+
+def test_chat_json_bad_key_and_no_key(monkeypatch):
+    monkeypatch.setattr(llm.requests, "post", lambda *a, **k: FakeResponse(status=401, payload={}))
+    with pytest.raises(llm.ServiceError, match="bad_key"):
+        llm.chat_json(CHAIN, "sys", [], coach.Turn)
+    with pytest.raises(llm.ServiceError, match="no_key"):
+        llm.chat_json([], "sys", [], coach.Turn)
+
+
+def test_chat_json_garbage_is_reported(monkeypatch):
+    monkeypatch.setattr(llm.requests, "post", lambda *a, **k: FakeResponse(payload={"choices": [{"message": {"content": "nope"}}]}))
+    with pytest.raises(llm.ServiceError, match="bad_response"):
+        llm.chat_json(CHAIN, "sys", [], coach.Turn)
+
+
+def test_network_error_moves_to_next_provider(monkeypatch):
+    import requests
+
+    chain = [llm.Provider("Groq", llm.GROQ_BASE, "k", ["m1"]), llm.Provider("Gemini", llm.GEMINI_BASE, "g", ["gm"])]
+
+    def post(url, headers=None, json=None, timeout=None, **kw):
+        if "groq" in url:
+            raise requests.ConnectionError("down")
+        return FakeResponse(payload=chat_payload(TURN))
+
+    monkeypatch.setattr(llm.requests, "post", post)
+    _, engine = llm.chat_json(chain, "sys", [], coach.Turn)
+    assert engine == "Gemini · gm"
+
+
+def test_tts_chunking_and_join(monkeypatch):
+    text = "مرحبا بك في الجامعة. " * 30
+    chunks = llm.chunk_for_tts(text)
+    assert all(len(c) <= llm.TTS_MAX_CHARS for c in chunks)
+    assert "".join(chunks).replace(" ", "") == text.replace(" ", "")
+    monkeypatch.setattr(llm.requests, "post", lambda *a, **k: FakeResponse(content=wav_bytes()))
+    out = llm.speak(CHAIN, text, "Noura")
+    with wave.open(io.BytesIO(out)) as w:
+        assert w.getnframes() == 800 * len(chunks)
+
+
+def test_tts_failure_raises(monkeypatch):
+    monkeypatch.setattr(llm.requests, "post", lambda *a, **k: FakeResponse(status=403, payload={}))
+    with pytest.raises(llm.ServiceError):
+        llm.speak(CHAIN, "مرحبا", "Noura")
+
+
+def test_transcribe(monkeypatch):
+    monkeypatch.setattr(llm.requests, "post", lambda *a, **k: FakeResponse(payload={"text": " أريد أن أحذف مقررا "}))
+    assert llm.transcribe(CHAIN, wav_bytes()) == "أريد أن أحذف مقررا"
+    with pytest.raises(llm.ServiceError):
+        llm.transcribe([], b"")
+
+
+def test_model_picking():
+    assert llm.pick_groq_models(["openai/gpt-oss-20b", "x"]) == ["openai/gpt-oss-20b"]
+    assert llm.pick_groq_models([]) == llm.GROQ_CHAT_MODELS
+    picked = llm.pick_gemini_models(["models/gemini-2.5-flash", "models/gemini-3.6-flash", "models/gemini-3.6-flash-lite",
+                                     "models/gemini-3.6-flash-image"])
+    assert picked[0] == "gemini-3.6-flash"
+
+
+# ---------------------------------------------------------------- coach & scenes
+
+
+def test_apply_turn_merges_state():
+    scene = BY_ID["registrar"]
+    s = coach.Session("registrar")
+    coach.add_student_line(s, "السلام عليكم")
+    turn = coach.Turn.model_validate({**TURN, "completed_missions": [1, 9],
+                                      "feedback": {"ok": False, "corrected": "السَّلَامُ عَلَيْكُمْ", "note": "Good!"},
+                                      "new_words": [{"arabic": "مُقَرَّر", "meaning": "course"}]})
+    coach.apply_turn(s, turn, scene)
+    assert s.done == {1}
+    assert s.lines[0].feedback.note == "Good!"
+    assert s.words == {"مُقَرَّر": "course"}
+    assert not s.finished
+    coach.apply_turn(s, coach.Turn.model_validate({**TURN, "completed_missions": [2, 3]}), scene)
+    assert s.finished
+
+
+def test_drop_last_student_line():
+    s = coach.Session("library")
+    coach.add_student_line(s, "مرحبا")
+    coach.drop_last_student_line(s)
+    assert s.lines == [] and s.history == []
+
+
+def test_prompt_respects_gender_and_language():
+    p = coach.Profile(name="Amina", native="Français", level="starter", gender="f")
+    prompt = coach.system_prompt(BY_ID["clinic"], p)
+    assert "feminine" in prompt and "Français" in prompt and "عَائِشَة" in prompt and "الدُّكْتُورَة" in prompt
+    assert "1. Describe what is wrong" in prompt
+
+
+def test_phrases_render_gender_forms():
+    sc = BY_ID["classmate"]
+    assert phrase("مَا تَخَصُّصُ{k}؟", "f", sc).endswith("كِ؟")
+    assert phrase("مَا تَخَصُّصُ{k}؟", "m", sc).endswith("كَ؟")
+    assert phrase("أَعْتَذِرُ يَا {dr}", "f", BY_ID["professor"]) == "أَعْتَذِرُ يَا دُكْتُورَة"
+    for sc in SCENES:
+        for ar, _ in sc.phrases:
+            assert "{" not in phrase(ar, "m", sc)
+        assert len(sc.missions) == 3
+
+
+def test_strip_harakat():
+    assert coach.strip_harakat("أَهْلًا وَسَهْلًا") == "أهلا وسهلا"

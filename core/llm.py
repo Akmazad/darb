@@ -1,0 +1,281 @@
+"""Thin client for OpenAI-compatible endpoints (Groq first, Gemini as backup).
+
+Both providers have a free tier that needs no credit card. Everything goes through
+plain HTTPS so there is no vendor SDK to pin.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import wave
+from dataclasses import dataclass, field
+from typing import TypeVar
+
+import requests
+from pydantic import BaseModel, ValidationError
+
+T = TypeVar("T", bound=BaseModel)
+
+GROQ_BASE = "https://api.groq.com/openai/v1"
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+
+# Tried in order; whatever the account actually exposes wins.
+GROQ_CHAT_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+GEMINI_CHAT_HINTS = ["flash"]  # picks the newest non-lite "flash" model the key can see
+STT_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo"]
+TTS_MODEL = "canopylabs/orpheus-arabic-saudi"
+TTS_MAX_CHARS = 190
+
+
+class ServiceError(Exception):
+    """Something the person using the app should read."""
+
+
+@dataclass
+class Provider:
+    name: str
+    base: str
+    key: str
+    models: list[str] = field(default_factory=list)
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.key}"}
+
+
+def _secret(name: str) -> str:
+    try:
+        import streamlit as st
+
+        value = st.secrets.get(name, "")
+    except Exception:  # no secrets file
+        value = ""
+    return (value or os.environ.get(name, "")).strip()
+
+
+def list_models(base: str, key: str, timeout: float = 8.0) -> list[str]:
+    try:
+        r = requests.get(f"{base}/models", headers={"Authorization": f"Bearer {key}"}, timeout=timeout)
+        r.raise_for_status()
+        return [m.get("id", "") for m in r.json().get("data", [])]
+    except (requests.RequestException, ValueError):
+        return []
+
+
+def pick_groq_models(available: list[str]) -> list[str]:
+    if not available:
+        return list(GROQ_CHAT_MODELS)
+    chosen = [m for m in GROQ_CHAT_MODELS if m in available]
+    return chosen or list(GROQ_CHAT_MODELS)
+
+
+def pick_gemini_models(available: list[str]) -> list[str]:
+    ids = [m.removeprefix("models/") for m in available]
+    flash = [m for m in ids if any(h in m for h in GEMINI_CHAT_HINTS)
+             and not re.search(r"lite|image|tts|audio|live|embedding|thinking-exp", m)]
+
+    def version(m: str) -> tuple:
+        nums = re.findall(r"\d+(?:\.\d+)?", m)
+        return tuple(float(n) for n in nums[:1]) + (("preview" not in m and "exp" not in m),)
+
+    flash.sort(key=version, reverse=True)
+    return flash[:2] or ["gemini-flash-latest"]
+
+
+def providers(groq_key: str = "", gemini_key: str = "") -> list[Provider]:
+    """Build the provider chain from explicit keys, then secrets/env."""
+    out: list[Provider] = []
+    gk = groq_key or _secret("GROQ_API_KEY")
+    if gk:
+        out.append(Provider("Groq", GROQ_BASE, gk, pick_groq_models(list_models(GROQ_BASE, gk))))
+    mk = gemini_key or _secret("GEMINI_API_KEY")
+    if mk:
+        out.append(Provider("Gemini", GEMINI_BASE, mk, pick_gemini_models(list_models(GEMINI_BASE, mk))))
+    return out
+
+
+# ---------------------------------------------------------------- chat
+
+
+def _strict_schema(model: type[BaseModel]) -> dict:
+    """Pydantic schema -> strict JSON schema (all fields required, no extras, inlined refs)."""
+    schema = model.model_json_schema()
+    defs = schema.pop("$defs", {})
+
+    def fix(node):
+        if isinstance(node, dict):
+            if "$ref" in node:
+                return fix(dict(defs[node["$ref"].split("/")[-1]]))
+            node = {k: fix(v) for k, v in node.items() if k not in ("title", "default")}
+            if node.get("type") == "object":
+                node["additionalProperties"] = False
+                node["required"] = list(node.get("properties", {}))
+            return node
+        if isinstance(node, list):
+            return [fix(n) for n in node]
+        return node
+
+    return fix(schema)
+
+
+def _extract_json(text: str) -> str:
+    text = (text or "").strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
+    if fence:
+        return fence.group(1)
+    start, end = text.find("{"), text.rfind("}")
+    return text[start : end + 1] if start != -1 and end > start else text
+
+
+def _post_chat(p: Provider, model: str, messages: list[dict], schema: type[BaseModel], strict: bool, timeout: float) -> str:
+    body: dict = {"model": model, "messages": messages, "temperature": 0.6, "max_tokens": 4000}
+    if strict:
+        body["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": schema.__name__, "schema": _strict_schema(schema), "strict": True},
+        }
+    else:
+        body["response_format"] = {"type": "json_object"}
+    if p.name == "Groq" and model.startswith("openai/gpt-oss"):
+        body["reasoning_effort"] = "low"
+    r = requests.post(f"{p.base}/chat/completions", headers=p.headers, json=body, timeout=timeout)
+    if r.status_code == 429:
+        raise ServiceError("rate_limited")
+    if r.status_code in (401, 403):
+        raise ServiceError("bad_key")
+    if r.status_code >= 400:
+        raise ServiceError(f"http_{r.status_code}: {r.text[:200]}")
+    try:
+        return r.json()["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, ValueError) as exc:
+        raise ServiceError("bad_response") from exc
+
+
+def chat_json(chain: list[Provider], system: str, messages: list[dict], schema: type[T], timeout: float = 45.0) -> tuple[T, str]:
+    """Ask for a reply matching `schema`. Walks providers/models until one succeeds.
+
+    Returns (parsed object, "provider · model").
+    """
+    if not chain:
+        raise ServiceError("no_key")
+    hint = (
+        "\n\nRespond with a single JSON object that matches this schema exactly, no prose:\n"
+        + json.dumps(_strict_schema(schema), ensure_ascii=False)
+    )
+    last = ServiceError("bad_response")
+    for p in chain:
+        give_up_provider = False
+        for model in p.models:
+            for strict in (True, False):  # strict schema first, then JSON mode + schema in prompt
+                sys_msg = system if strict else system + hint
+                try:
+                    raw = _post_chat(p, model, [{"role": "system", "content": sys_msg}, *messages], schema, strict, timeout)
+                    return schema.model_validate_json(_extract_json(raw)), f"{p.name} · {model}"
+                except requests.RequestException:
+                    last, give_up_provider = ServiceError("network"), True
+                    break
+                except ServiceError as exc:
+                    last = exc
+                    if str(exc) == "bad_key":
+                        give_up_provider = True
+                        break
+                    if str(exc) == "rate_limited":
+                        break  # try the next model
+                except (ValidationError, ValueError):
+                    last = ServiceError("bad_response")
+            if give_up_provider:
+                break
+    raise last
+
+
+# ---------------------------------------------------------------- speech
+
+
+def transcribe(chain: list[Provider], audio: bytes, filename: str = "speech.wav", timeout: float = 40.0) -> str:
+    groq = next((p for p in chain if p.name == "Groq"), None)
+    if not groq:
+        raise ServiceError("no_stt")
+    last: Exception = ServiceError("stt_failed")
+    for model in STT_MODELS:
+        try:
+            r = requests.post(
+                f"{groq.base}/audio/transcriptions",
+                headers=groq.headers,
+                files={"file": (filename, audio, "audio/wav")},
+                data={"model": model, "language": "ar", "response_format": "json", "temperature": "0"},
+                timeout=timeout,
+            )
+            if r.status_code == 429:
+                last = ServiceError("rate_limited")
+                continue
+            r.raise_for_status()
+            return (r.json().get("text") or "").strip()
+        except (requests.RequestException, ValueError):
+            last = ServiceError("stt_failed")
+    raise last
+
+
+def chunk_for_tts(text: str, limit: int = TTS_MAX_CHARS) -> list[str]:
+    parts = re.split(r"(?<=[.!؟?،,؛])\s+", (text or "").strip())
+    chunks: list[str] = []
+    cur = ""
+    for part in parts:
+        while len(part) > limit:  # very long clause: cut at a space
+            cut = part.rfind(" ", 0, limit)
+            cut = cut if cut > 0 else limit
+            chunks.append(part[:cut].strip())
+            part = part[cut:].strip()
+        if len(cur) + len(part) + 1 <= limit:
+            cur = f"{cur} {part}".strip()
+        else:
+            if cur:
+                chunks.append(cur)
+            cur = part
+    if cur:
+        chunks.append(cur)
+    return [c for c in chunks if c]
+
+
+def join_wavs(blobs: list[bytes]) -> bytes:
+    if len(blobs) == 1:
+        return blobs[0]
+    out = io.BytesIO()
+    params = None
+    with wave.open(out, "wb") as w:
+        for b in blobs:
+            with wave.open(io.BytesIO(b), "rb") as r:
+                if params is None:
+                    params = r.getparams()
+                    w.setparams(params)
+                w.writeframes(r.readframes(r.getnframes()))
+    return out.getvalue()
+
+
+def speak(chain: list[Provider], text: str, voice: str, timeout: float = 30.0) -> bytes:
+    """Saudi-Arabic speech for `text` (WAV bytes). Raises ServiceError if unavailable."""
+    groq = next((p for p in chain if p.name == "Groq"), None)
+    if not groq:
+        raise ServiceError("no_tts")
+    blobs = []
+    for chunk in chunk_for_tts(text):
+        try:
+            r = requests.post(
+                f"{groq.base}/audio/speech",
+                headers=groq.headers,
+                json={"model": TTS_MODEL, "input": chunk, "voice": voice, "response_format": "wav"},
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            raise ServiceError("tts_failed") from exc
+        if r.status_code >= 400 or not r.content.startswith(b"RIFF"):
+            raise ServiceError("tts_failed")
+        blobs.append(r.content)
+    if not blobs:
+        raise ServiceError("tts_failed")
+    try:
+        return join_wavs(blobs)
+    except wave.Error as exc:
+        raise ServiceError("tts_failed") from exc
