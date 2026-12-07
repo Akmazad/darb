@@ -5,7 +5,7 @@ import wave
 import pytest
 
 from core import coach, llm
-from core.scenes import BY_ID, SCENES, phrase
+from core.scenes import BY_ID, CATEGORIES, SCENES, phrase, scenes_for
 
 
 # ---------------------------------------------------------------- helpers
@@ -199,3 +199,30 @@ def test_phrases_render_gender_forms():
 
 def test_strip_harakat():
     assert coach.strip_harakat("أَهْلًا وَسَهْلًا") == "أهلا وسهلا"
+
+
+def test_catalogue_is_well_formed():
+    voices = {"Abdullah", "Fahad", "Sultan", "Lulwa", "Noura", "Aisha"}
+    assert len(BY_ID) == len(SCENES)
+    for sc in SCENES:
+        assert sc.audience in ("student", "faculty", "all") and sc.category in CATEGORIES and sc.level in (1, 2, 3)
+        assert sc.male.voice in voices and sc.female.voice in voices
+        assert len(sc.phrases) == 4
+    assert len(scenes_for("student")) >= 15 and len(scenes_for("faculty")) >= 20
+    assert scenes_for("") == scenes_for("student")
+    assert scenes_for("faculty")[0].audience == "faculty" and scenes_for("faculty")[-1].audience == "all"
+
+
+def test_gender_choices_in_phrases():
+    sc = BY_ID["grade"]
+    assert phrase(sc.phrases[0][0], "m", sc) == "أَيُّ سُؤَالٍ تَقْصِدُ؟"
+    assert phrase(sc.phrases[0][0], "f", sc) == "أَيُّ سُؤَالٍ تَقْصِدِينَ؟"
+    assert "|" not in "".join(phrase(a, g, s) for s in SCENES for a, _ in s.phrases for g in "mf")
+
+
+def test_faculty_prompt_uses_title_and_role():
+    p = coach.Profile(name="Sam", native="English", level="getting_by", gender="m", role="faculty")
+    prompt = coach.system_prompt(BY_ID["first_lecture"], p)
+    assert "faculty member" in prompt and "دُكْتُور Sam" in prompt and "class representative" in prompt
+    student = coach.system_prompt(BY_ID["registrar"], coach.Profile(name="Amina"))
+    assert "international student" in student and "دُكْتُور" not in student

@@ -113,3 +113,39 @@ div.st-key-side { position: sticky; top: 1rem; }
 .stButton button[kind="primary"] { padding-left: 1.2rem; padding-right: 1.2rem; }
 [data-testid="stChatInput"] { border-radius: 6px; }
 .d-foot { margin-top:3rem; border-top:1px solid var(--rule); padding-top:.8rem; color:var(--muted); font-size:.78rem; display:flex; justify-content:space-between; flex-wrap:wrap; gap:.5rem; }
+
+/* ---------- welcome: who's practising ---------- */
+.d-hero.single { grid-template-columns: 1fr; max-width: 46rem; gap: 1rem; padding-bottom: 2rem; }
+.d-hero.single p { margin-top: 1rem; font-size: 1.08rem; }
+div[class*="st-key-role_card_"] {
+  background: var(--card); border:1px solid var(--rule); border-radius:4px; padding:1.6rem 1.6rem 1.3rem;
+  transition: border-color .15s ease;
+}
+div[class*="st-key-role_card_"]:hover { border-color: var(--green); }
+.d-role .ar { font-size:2.1rem; color:var(--green); line-height:1.4; text-align:right; }
+.d-role h3 { font-family:'Instrument Serif', serif; font-weight:400; font-size:1.9rem; margin:.2rem 0 .7rem; color:var(--ink); }
+.d-role ul { list-style:none; padding:0; margin:0; display:flex; flex-wrap:wrap; gap:.4rem; }
+.d-role li { border:1px solid var(--rule); border-radius:999px; padding:.15rem .7rem; font-size:.84rem; color:#4a4237; background: var(--paper); }
+.d-role .count { color:var(--muted); font-size:.8rem; margin:.9rem 0 0; letter-spacing:.06em; text-transform:uppercase; }
+
+/* ---------- home: steps, list header, cards ---------- */
+.d-steps { list-style:none; counter-reset: step; display:flex; flex-wrap:wrap; gap:.4rem 1.2rem; padding:0; margin:1rem 0 0; font-size:.86rem; color:var(--muted); }
+.d-steps li { counter-increment: step; display:flex; align-items:center; gap:.4rem; }
+.d-steps li::before { content: counter(step); width:1.35rem; height:1.35rem; border-radius:50%; border:1px solid var(--green); color:var(--green);
+  display:inline-flex; align-items:center; justify-content:center; font-size:.72rem; font-weight:600; }
+.d-steps b { color: var(--ink); font-weight:500; }
+.d-list-head { display:flex; gap:1rem; align-items:baseline; } .d-list-head .d-label { margin:0; }
+.d-progress { font-size:.8rem; color:var(--muted); }
+.d-card-meta { display:flex; justify-content:space-between; align-items:center; font-size:.7rem; letter-spacing:.1em; text-transform:uppercase; color:var(--muted); }
+.d-level { display:inline-flex; align-items:center; gap:3px; letter-spacing:.06em; }
+.d-level i { width:6px; height:6px; border-radius:50%; border:1px solid var(--saffron); display:inline-block; }
+.d-level i.on { background: var(--saffron); }
+.d-level i:last-of-type { margin-right:.35rem; }
+.d-card .title-ar { font-size:1.55rem; color:var(--ink); line-height:1.5; text-align:right; margin-top:.5rem; }
+.d-card h3 { margin-top:.1rem; display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; }
+.d-badge { font-size:.68rem; font-weight:500; color:var(--green); background:var(--green-soft); border-radius:999px; padding:.05rem .55rem; letter-spacing:.02em; }
+
+/* ---------- scene: kicker and first-turn tip ---------- */
+.d-kicker { font-size:.72rem; letter-spacing:.12em; text-transform:uppercase; color:var(--saffron); margin:0 0 .3rem; }
+.d-tip { border:1px dashed var(--green); background: var(--green-soft); color:#1f4436; border-radius:4px; padding:.65rem .9rem; font-size:.88rem; line-height:1.5; margin-bottom:.6rem; }
+.d-steps, .d-steps li { margin-left:0 !important; padding-left:0 !important; }

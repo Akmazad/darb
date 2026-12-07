@@ -7,6 +7,7 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from core import coach, llm
+from core.scenes import BY_ID, scenes_for
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = str(ROOT / "streamlit_app.py")
@@ -55,10 +56,48 @@ def ok(at: AppTest) -> None:
     assert not at.exception, [e.value for e in at.exception]
 
 
-def test_home_renders_all_scenes(fake):
+def home(role: str = "student") -> AppTest:
     at = AppTest.from_file(ENTRY, default_timeout=30).run()
     ok(at)
-    assert len([b for b in at.button if b.key and b.key.startswith("start_")]) == 8
+    at.button(key=f"role_{role}").click().run()
+    ok(at)
+    return at
+
+
+def start_keys(at: AppTest) -> set[str]:
+    return {b.key.removeprefix("start_") for b in at.button if b.key and b.key.startswith("start_")}
+
+
+def test_welcome_asks_who_is_practising(fake):
+    at = AppTest.from_file(ENTRY, default_timeout=30).run()
+    ok(at)
+    assert not start_keys(at)
+    assert at.button(key="role_student") and at.button(key="role_faculty")
+
+
+def test_each_role_sees_its_own_situations(fake):
+    at = home("student")
+    assert start_keys(at) == {s.id for s in scenes_for("student")}
+    assert "registrar" in start_keys(at) and "first_lecture" not in start_keys(at)
+    at.button(key="switch_role").click().run()
+    at.button(key="role_faculty").click().run()
+    ok(at)
+    keys = start_keys(at)
+    assert {"first_lecture", "leave", "appointment", "pharmacy"} <= keys and "registrar" not in keys
+
+
+def test_filter_and_search(fake):
+    at = home("faculty")
+    at.pills(key="cat").set_value("health").run()
+    ok(at)
+    assert start_keys(at) and all(BY_ID[k].category == "health" for k in start_keys(at))
+    at.pills(key="cat").set_value(None).run()
+    at.text_input(key="q").input("leave").run()
+    ok(at)
+    assert "leave" in start_keys(at) and "parking" not in start_keys(at)
+    at.text_input(key="q").input("zzzz").run()
+    ok(at)
+    assert not start_keys(at)
 
 
 def test_no_key_disables_start(monkeypatch):
@@ -67,12 +106,13 @@ def test_no_key_disables_start(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     st.cache_data.clear()
     at = AppTest.from_file(ENTRY, default_timeout=30).run()
+    at.button(key="role_student").click().run()
     ok(at)
     assert at.button(key="start_registrar").disabled
 
 
 def test_full_conversation_flow(fake):
-    at = AppTest.from_file(ENTRY, default_timeout=30).run()
+    at = home("student")
     at.segmented_control(key="p_gender").set_value("f").run()
     at.button(key="start_registrar").click().run()
     ok(at)
@@ -102,10 +142,12 @@ def test_full_conversation_flow(fake):
     at.button(key="other").click().run()
     ok(at)
     assert at.session_state["view"] == "home"
+    assert at.session_state["progress"]["registrar"] == round((100 + 72 + 64 + 58) / 4)
+    assert at.button(key="start_registrar").label == "Practise again"
 
 
 def test_error_keeps_message_for_retry(fake):
-    at = AppTest.from_file(ENTRY, default_timeout=30).run()
+    at = home("student")
     at.button(key="start_clinic").click().run()
     fake["fail"] = "rate_limited"
     at.chat_input(key="composer").set_value("عندي صداع").run()
@@ -120,8 +162,19 @@ def test_error_keeps_message_for_retry(fake):
 
 
 def test_display_toggles(fake):
-    at = AppTest.from_file(ENTRY, default_timeout=30).run()
+    at = home("student")
     at.button(key="start_library").click().run()
     for key in ("show_tr", "show_tl", "harakat"):
         at.toggle(key=key).set_value(not at.toggle(key=key).value).run()
         ok(at)
+
+
+def test_faculty_scene_runs(fake):
+    at = home("faculty")
+    at.button(key="start_first_lecture").click().run()
+    ok(at)
+    s = at.session_state["session"]
+    assert s.scene_id == "first_lecture" and s.lines[0].speaker == "them"
+    at.chat_input(key="composer").set_value("أنا الدكتور سام وسأدرسكم هذا المقرر").run()
+    ok(at)
+    assert at.session_state["session"].student_turns == 1

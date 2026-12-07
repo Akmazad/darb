@@ -11,7 +11,7 @@ import streamlit as st
 st.set_page_config(page_title="Darb · درب", page_icon=":material/signpost:", layout="wide")
 
 from core import coach, llm  # noqa: E402
-from core.scenes import BY_ID, SCENES, phrase  # noqa: E402
+from core.scenes import BY_ID, CATEGORIES, phrase, scenes_for  # noqa: E402
 
 ROOT = Path(__file__).parent
 st.html(f"<style>{(ROOT / 'assets' / 'style.css').read_text(encoding='utf-8')}</style>")
@@ -30,6 +30,7 @@ ERRORS = {
 for k, v in {
     "view": "home", "profile": coach.Profile(), "session": None, "debrief": None, "error": None,
     "groq_key": "", "gemini_key": "", "audio": None, "last_autoplay": None, "needs_opening": False,
+    "progress": {},
 }.items():
     st.session_state.setdefault(k, v)
 
@@ -101,8 +102,21 @@ def take_turn(student_text: str | None, spoken: bool = False) -> None:
 # ---------------------------------------------------------------- shared pieces
 
 
+def choose_role(role: str) -> None:
+    st.session_state.profile.role = role
+    st.session_state.view = "home"
+    st.session_state.pop("cat", None)
+    st.session_state.pop("q", None)
+
+
 def top_bar() -> None:
-    left, right = st.columns([4, 1], vertical_alignment="bottom")
+    role = st.session_state.profile.role
+    left, mid, right = st.columns([3, 1.1, 1], vertical_alignment="bottom")
+    if role:
+        mid.button("Faculty · switch" if role == "faculty" else "Student · switch", key="switch_role",
+                   icon=":material/swap_horiz:", type="tertiary",
+                   on_click=choose_role, args=("",), width="stretch",
+                   help="Switch between student and faculty situations")
     with left:
         html("""<div class="d-bar" style="border:none;margin:0;padding:0">
                   <div class="d-mark"><span class="ar">دَرْب</span><span class="lat">Darb</span></div>
@@ -120,7 +134,7 @@ def top_bar() -> None:
                           help="Free, no card: console.groq.com/keys. Stays in this browser tab only.")
             st.text_input("Gemini API key (optional backup)", type="password", key="gemini_key",
                           help="Free at aistudio.google.com/apikey. Used if Groq is busy.")
-    html('<div class="d-bar"><span></span><span class="meta">Spoken Arabic practice for international students</span></div>')
+    html('<div class="d-bar"><span></span><span class="meta">Spoken Arabic practice for international students and faculty</span></div>')
 
 
 def footer(engine: str = "") -> None:
@@ -145,16 +159,80 @@ def show_error() -> None:
 # ---------------------------------------------------------------- home
 
 
-def home() -> None:
+LEVEL_TAGS = {1: "Easy", 2: "Everyday", 3: "Challenging"}
+
+HERO = {
+    "student": ("Practise the Arabic you’ll <em>actually</em> need on campus.",
+                "From the registrar’s desk to the exam hall, talk real situations through with Saudi staff and "
+                "classmates. Speak or type. You get quiet corrections in your own language as you go, and a short review at the end."),
+    "faculty": ("Run your class, your paperwork and your clinic visits <em>in Arabic</em>.",
+                "Practise the conversations non-Arabic-speaking faculty meet every week: students after class, HR and "
+                "finance, hospital appointments, the research deanship. Speak or type, and get quiet corrections in your own language."),
+}
+
+
+def welcome() -> None:
     top_bar()
-    html("""<section class="d-hero">
-      <div><h1>Practise the Arabic you’ll <em>actually</em> need on campus.</h1></div>
-      <div><p>Pick a real situation, from the registrar’s desk to the clinic, and talk it through with a Saudi staff member
-      or classmate. Speak or type. You get quiet corrections in your own language as you go, and a short review at the end.</p>
-      <div class="ar-line">خُطْوَةً خُطْوَةً، تُصْبِحُ العَرَبِيَّةُ لُغَةَ يَوْمِكَ</div></div>
+    html("""<section class="d-hero single">
+      <div><h1>Arabic for the conversations that <em>matter</em> at university.</h1>
+      <p>Real situations, a Saudi voice on the other side, and gentle corrections in your own language.
+      Choose who you are and we’ll show you the situations you’ll actually meet.</p></div>
+    </section>""")
+    html('<p class="d-label">Who’s practising?</p>')
+    cards = {
+        "student": ("طَالِبٌ دَوْلِيٌّ", "I’m an international student",
+                    ["Registration and exams", "Your monthly allowance", "Clinic and pharmacy", "Making friends"]),
+        "faculty": ("عُضْوُ هَيْئَةِ التَّدْرِيسِ", "I’m a faculty member",
+                    ["Your classes and students", "HR, contracts and leave", "Hospital appointments", "Research and colleagues"]),
+    }
+    cols = st.columns(2, gap="medium")
+    for col, (role, (ar, label, examples)) in zip(cols, cards.items()):
+        count = len(scenes_for(role))
+        with col, st.container(key=f"role_card_{role}"):
+            items = "".join(f"<li>{escape(e)}</li>" for e in examples)
+            html(f"""<div class="d-role"><div class="ar">{ar}</div><h3>{escape(label)}</h3>
+                     <ul>{items}</ul><p class="count">{count} situations</p></div>""")
+            st.button("Start here", key=f"role_{role}", type="primary", icon=":material/arrow_forward:",
+                      on_click=choose_role, args=(role,), width="stretch")
+    footer()
+
+
+def scene_card(sc, profile: coach.Profile) -> None:
+    person = sc.person(profile.gender)
+    title = sc.title_prefix[1 if profile.gender == "f" else 0]
+    missions = "".join(f"<li>{escape(m)}</li>" for m in sc.missions)
+    cat_name = CATEGORIES[sc.category][0]
+    dots = "".join(f'<i class="{"on" if i <= sc.level else ""}"></i>' for i in (1, 2, 3))
+    best = st.session_state.progress.get(sc.id)
+    badge = f'<span class="d-badge">Practised · {best}</span>' if best is not None else ""
+    with st.container(key=f"card_{sc.id}"):
+        html(f"""<div class="d-card">
+            <div class="d-card-meta"><span>{escape(cat_name)}</span><span class="d-level" title="{LEVEL_TAGS[sc.level]}">{dots}
+            {LEVEL_TAGS[sc.level]}</span></div>
+            <div class="ar title-ar">{sc.title_ar}</div>
+            <h3>{escape(sc.title)} {badge}</h3><p class="place">{escape(sc.place)}</p>
+            <ol>{missions}</ol>
+            <p class="with">With <b>{escape(person.name_en)}</b>
+               <span class="ar" style="font-size:1rem">({escape((title + ' ' + person.name_ar).strip())})</span>,
+               {escape(sc.role_plain)}</p></div>""")
+        st.button("Practise again" if best is not None else "Start", key=f"start_{sc.id}", on_click=start_scene,
+                  args=(sc.id,), type="secondary" if best is not None else "primary",
+                  icon=":material/replay:" if best is not None else ":material/arrow_forward:", disabled=not chain())
+
+
+def home() -> None:
+    profile: coach.Profile = st.session_state.profile
+    if not profile.role:
+        welcome()
+        return
+    top_bar()
+    h1, lede = HERO[profile.role]
+    html(f"""<section class="d-hero">
+      <div><h1>{h1}</h1></div>
+      <div><p>{lede}</p>
+      <ol class="d-steps"><li><b>Pick</b> a situation</li><li><b>Talk</b> it through</li><li><b>Review</b> and keep the phrases</li></ol></div>
     </section>""")
 
-    profile: coach.Profile = st.session_state.profile
     with st.container(key="profile"):
         html('<p class="d-label">About you</p>')
         c1, c2, c3, c4 = st.columns([1, 1, 1.75, 0.75])
@@ -170,31 +248,32 @@ def home() -> None:
         profile.gender = c4.segmented_control(
             "Address me as", ["m", "f"], default=profile.gender, required=True, key="p_gender",
             format_func={"m": "He", "f": "She"}.__getitem__,
-            help="Arabic verbs and pronouns change with gender. You'll practise with staff of the same gender, as on campus.",
+            help="Arabic verbs and pronouns change with gender. You'll talk with someone of the same gender, as in Saudi university offices and sections.",
         )
 
     if not chain():
         st.info("This copy of Darb has no model key yet. Paste a free Groq key under **Model & keys** (top right) "
                 "and you're ready. It takes about a minute at console.groq.com/keys.", icon=":material/key:")
 
+    scenes = scenes_for(profile.role)
     st.space("medium")
-    html('<p class="d-label">Choose a situation</p>')
-    cols = st.columns(2, gap="medium")
-    for i, sc in enumerate(SCENES):
-        person = sc.person(profile.gender)
-        title = sc.title_prefix[1 if profile.gender == "f" else 0]
-        missions = "".join(f"<li>{escape(m)}</li>" for m in sc.missions)
-        with cols[i % 2]:
-            with st.container(key=f"card_{sc.id}"):
-                html(f"""<div class="d-card">
-                    <div class="d-card-top"><span class="d-num">{i + 1:02d}</span><span class="ar">{sc.title_ar}</span></div>
-                    <h3>{escape(sc.title)}</h3><p class="place">{escape(sc.place)}</p>
-                    <ol>{missions}</ol>
-                    <p class="with">You'll talk to <b>{escape(person.name_en)}</b>
-                       <span class="ar" style="font-size:1rem">({escape((title + ' ' + person.name_ar).strip())})</span>,
-                       {escape(sc.role)}</p></div>""")
-                st.button("Start", key=f"start_{sc.id}", on_click=start_scene, args=(sc.id,), type="primary",
-                          icon=":material/arrow_forward:", disabled=not chain())
+    done = sum(1 for sc in scenes if sc.id in st.session_state.progress)
+    f1, f2 = st.columns([3, 1.2], vertical_alignment="bottom")
+    f1.html(f'<div class="d-list-head"><p class="d-label">Choose a situation</p>'
+            f'<span class="d-progress">{done} of {len(scenes)} practised</span></div>')
+    cats = [c for c in CATEGORIES if any(sc.category == c for sc in scenes)]
+    query = f2.text_input("Search", key="q", placeholder="Search: clinic, leave, exam…", label_visibility="collapsed",
+                          icon=":material/search:").strip().lower()
+    cat = st.pills("Category", cats, key="cat", label_visibility="collapsed",
+                   format_func=lambda c: f"{CATEGORIES[c][1]} {CATEGORIES[c][0]}")
+    shown = [sc for sc in scenes if (not cat or sc.category == cat)
+             and (not query or query in " ".join((sc.title, sc.place, sc.situation, sc.role, sc.title_ar)).lower())]
+    if not shown:
+        html('<div class="d-empty">No situation matches that. Try another word, or clear the filter.</div>')
+    cols = st.columns(3, gap="medium")
+    for i, sc in enumerate(shown):
+        with cols[i % 3]:
+            scene_card(sc, profile)
     footer()
 
 
@@ -261,8 +340,8 @@ def scene_view() -> None:
 
     top_bar()
     st.button("All situations", icon=":material/arrow_back:", on_click=go_home, type="tertiary", key="back")
-    num = SCENES.index(scene) + 1
-    html(f"""<div class="d-scene-head"><div><h2>{num:02d} · {escape(scene.title)}</h2>
+    html(f"""<div class="d-scene-head"><div><p class="d-kicker">{escape(CATEGORIES[scene.category][0])} · {escape(scene.place)}</p>
+             <h2>{escape(scene.title)}</h2>
              <div class="sub">{escape(scene.situation)}</div></div><div class="ar">{scene.title_ar}</div></div>""")
 
     left, right = st.columns([2.15, 1], gap="large")
@@ -297,7 +376,11 @@ def scene_view() -> None:
                     for w, m in session.words.items()) + "</div>")
 
     with left:
-        with st.container(key="transcript", height=500, autoscroll=True):
+        if session.student_turns == 0 and not st.session_state.error:
+            html(f"""<div class="d-tip"><b>Your turn.</b> Tap the microphone in the box below and answer {escape(person.name_en)}
+                 out loud, or type. No Arabic keyboard? Write in English and you'll get the Arabic back.
+                 Stuck? Open <i>Not sure what to say?</i></div>""")
+        with st.container(key="transcript", height=480, autoscroll=True):
             html(render_lines(session, scene, show_tr, show_tl, harakat))
         audio = st.session_state.audio
         if audio and audio["idx"] == len(session.lines) - 1 and session.lines and session.lines[-1].speaker == "them":
@@ -312,13 +395,13 @@ def scene_view() -> None:
         picked = None
         if session.suggestions and not session.finished:
             labels = {s.arabic: s.translation for s in session.suggestions}
-            with st.expander("Not sure what to say?", icon=":material/lightbulb:"):
+            with st.expander("Not sure what to say?", icon=":material/lightbulb:", expanded=profile.level == "starter"):
                 picked = st.pills("Tap one to say it", list(labels), key=f"sugg_{len(session.lines)}",
                                   format_func=lambda a: a if harakat else coach.strip_harakat(a))
                 for a, t in labels.items():
                     st.caption(f"{coach.strip_harakat(a)} — {t}")
 
-        value = st.chat_input("Type in Arabic, or tap the mic and speak", key="composer", accept_audio=True,
+        value = st.chat_input("Speak with the mic, or type in Arabic (English is fine if you're stuck)", key="composer", accept_audio=True,
                               max_chars=400, disabled=not chain())
 
     text, spoken = None, False
@@ -380,6 +463,8 @@ def debrief_view() -> None:
                     st.button("Back to the conversation", key="back_conv", on_click=lambda: st.session_state.update(view="scene"))
                 return
     rep: coach.Debrief = st.session_state.debrief
+    overall = round(sum(max(0, min(100, int(v))) for v in (rep.task_completion, rep.accuracy, rep.vocabulary, rep.fluency)) / 4)
+    st.session_state.progress[scene.id] = max(overall, st.session_state.progress.get(scene.id, 0))
     html(f"""<div class="d-scene-head"><div><h2>How it went</h2>
              <div class="sub">{escape(scene.title)} · {len(session.done)} of {len(scene.missions)} missions ·
              {session.student_turns} things said</div></div><div class="ar">{scene.title_ar}</div></div>""")

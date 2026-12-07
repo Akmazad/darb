@@ -1,11 +1,19 @@
 # Darb · دَرْب
 
-**Spoken Arabic practice for international students, built around the situations they actually face on campus.**
+**Spoken Arabic practice for international students and non-Arabic-speaking faculty, built around the situations they actually face at a Saudi university.**
 
-Most non-Arabic-speaking students at Saudi universities can read a textbook dialogue long before they can get through a
-real conversation at the registrar's desk. Darb closes that gap. You pick a situation (changing a course, borrowing a
-book, seeing the campus doctor, asking a professor for an extension…) and talk it through with a Saudi staff member or
-classmate, by voice or by keyboard.
+Most non-Arabic speakers at Saudi universities can read a textbook dialogue long before they can get through a real
+conversation at the registrar's desk, the HR office or the hospital. Darb closes that gap. You say whether you're a
+**student** or a **faculty member**, pick a situation, and talk it through with a Saudi counterpart by voice or keyboard.
+
+| | Situations |
+|---|---|
+| **Students** (18) | Change a course · Find your exam seat · Ask for more time · Your allowance hasn't arrived · Renew your residence permit · See the doctor · Report a fault in your room · Catch the campus bus · Meet a classmate · Join a student club · Plan a group project · plus everyday ones |
+| **Faculty** (23) | Your first lecture · A student disputes a mark · A phone in the exam · The projector won't work · Request annual leave · Renew your contract · Missing allowance on your salary · A timetable clash · Meet a colleague · Apply for a research grant · Exit and re-entry visa · Book a hospital appointment · See the specialist · Insurance approval for a scan · A leak in your flat · Get a parking permit · plus everyday ones |
+| **Everyone** | Borrow a book · Order lunch · At the pharmacy · Take a taxi · At the supermarket · Open a bank account · Get a SIM card |
+
+You can filter situations by category (offices and paperwork, class and study, health, people, daily life, getting
+around) or search for one, and each is marked easy, everyday or challenging.
 
 While you talk:
 
@@ -15,12 +23,12 @@ While you talk:
 - **You hear the reply.** The character answers in a Saudi Arabic voice, with optional transliteration and translation.
 - **You're never stuck.** Three suggested replies are one tap away.
 - **Gender-correct Arabic.** You choose how you want to be addressed. Every verb and pronoun follows that choice, and you
-  practise with a staff member of the same gender, as you would on campus.
+  talk with someone of the same gender, as in Saudi university offices and sections. Faculty are addressed as دُكْتُور / دُكْتُورَة.
 - **A review at the end.** You get scores for task, accuracy, vocabulary and fluency, what went well, what to work on
   next, and a phrasebook you can download.
 
 Darb is designed for Challenge 3 of the Imam Mohammad Ibn Saud Islamic University AI Arabic Language Hackathon:
-*teaching Arabic to university students who do not speak it.*
+*teaching Arabic to university students who do not speak it*. Darb extends this to the faculty members who teach them.
 
 ## It runs on free APIs
 
@@ -61,10 +69,10 @@ Get a free key at <https://console.groq.com/keys>. Either paste it in the app un
 ## Project layout
 
 ```
-streamlit_app.py      the three views: choose a scene, talk, review
+streamlit_app.py      the views: who's practising, choose a situation, talk, review
 core/llm.py           provider chain, structured output, speech in and out
 core/coach.py         prompts, schemas, conversation state
-core/scenes.py        the eight campus situations
+core/scenes.py        the situations, for students, faculty or both
 assets/style.css      the visual design
 tests/                unit and end-to-end tests (no network needed)
 ```
@@ -76,10 +84,12 @@ pip install pytest
 pytest
 ```
 
-The UI tests run the whole app with a fake model: starting a scene, talking by text and by suggestion, finishing the
-scene, retrying after an error, and changing the display options.
+The UI tests run the whole app with a fake model: choosing student or faculty, filtering and searching situations,
+starting a scene, talking by text and by suggestion, finishing and reviewing, retrying after an error, and changing the
+display options.
 
 ## Adding a situation
 
-Add a `Scene` to `core/scenes.py`. Each scene needs a title, the setting, three missions, four helpful phrases and a male and a
-female character. Use `{k}` in a phrase wherever the second-person suffix changes with gender (كَ / كِ).
+Add a `Scene` to `core/scenes.py`. Set who it's for (`student`, `faculty` or `all`), a category and a level from 1 to 3. Then give
+it a title, the setting, three missions, four helpful phrases, and a male and a female character. In a phrase, write
+`{k}` where the second-person suffix changes with gender (كَ / كِ), or `{masculine|feminine}` for any other word that changes.

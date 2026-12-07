@@ -16,7 +16,7 @@ LEVELS = {
     "getting_by": ("I can get by", "B1",
                    "Use two or three natural sentences, everyday vocabulary, and the occasional follow-up question."),
     "confident": ("Fairly confident", "B2+",
-                  "Talk as you would to any student: natural length, idiomatic but clear Modern Standard Arabic."),
+                  "Talk naturally, at normal length, in idiomatic but clear Modern Standard Arabic."),
 }
 
 NATIVE_LANGUAGES = [
@@ -24,7 +24,8 @@ NATIVE_LANGUAGES = [
     "Hausa", "Soomaali", "Русский", "中文", "Español", "Português",
 ]
 
-OPENING_CUE = "(The student has just walked up to you. Greet them and open the conversation in character.)"
+OPENING_CUE = ("(The conversation is about to begin. Open it in character, the way this situation would really start: "
+               "greet them and say one or two sentences.)")
 
 _HARAKAT = re.compile(r"[ؐ-ًؚ-ٰٟۖ-ۭ]")
 
@@ -108,7 +109,8 @@ class Profile:
     name: str = ""
     native: str = "English"
     level: str = "starter"
-    gender: str = "m"  # how to address the student; staff match it by default
+    gender: str = "m"  # how to address the learner; the other person matches it
+    role: str = ""  # "student" | "faculty" ("" until chosen; treated as student)
 
 
 def system_prompt(scene: Scene, profile: Profile) -> str:
@@ -117,34 +119,41 @@ def system_prompt(scene: Scene, profile: Profile) -> str:
     address = "a woman (use feminine second-person forms)" if profile.gender == "f" else "a man (use masculine second-person forms)"
     missions = "\n".join(f"{i}. {m}" for i, m in enumerate(scene.missions, 1))
     title = scene.title_prefix[1 if profile.gender == "f" else 0]
-    student = profile.name.strip() or "the student"
-    return f"""You are {title} {person.name_ar} ({person.name_en}), the {scene.role} at Imam Mohammad Ibn Saud Islamic University in Riyadh.
-Place: {scene.place}.
-Situation: {scene.situation}
+    name = profile.name.strip()
+    if profile.role == "faculty":
+        dr = "دُكْتُورَة" if profile.gender == "f" else "دُكْتُور"
+        who = (f"{name or 'the lecturer'}, a non-Arabic-speaking faculty member at Imam Mohammad Ibn Saud Islamic University "
+               f"who is learning Arabic. Treat them with the respect due to a faculty member and call them {dr}"
+               f"{' ' + name if name else ''} when you use their name")
+    else:
+        who = f"{name or 'the student'}, an international student at Imam Mohammad Ibn Saud Islamic University who is learning Arabic"
+    return f"""You are {(title + ' ').lstrip()}{person.name_ar} ({person.name_en}), {scene.role}.
+Place: {scene.place}, in Riyadh, Saudi Arabia.
+Situation, from the learner's point of view: {scene.situation}
 
-The person talking to you is {student}, an international student learning Arabic. Address them as {address}.
+The person talking to you is {who}. Address them as {address}.
 Their Arabic level: {level_name} ({cefr}). Their own language: {profile.native}.
 
 How you speak in `reply`:
-- Modern Standard Arabic, warm and natural, the way a polite Saudi {scene.role} really talks. A light Saudi courtesy such as حَيَّاكَ اللهُ or أَبْشِرْ is welcome now and then.
+- Modern Standard Arabic, warm and natural, the way a polite Saudi {scene.role_plain} really talks. A light Saudi courtesy such as حَيَّاكَ اللهُ or أَبْشِرْ is welcome now and then.
 - {level_rule}
 - Write `reply` with full diacritics (tashkeel) on every word.
-- Stay in character at all times. Never say you are an AI, a teacher or a simulation, and never correct the student inside `reply`.
-- Move the situation forward the way it would really go: ask for details you would genuinely need (ID, room number, symptoms...). Do not complete the student's tasks for them.
-- If the student writes in another language or is stuck, answer simply in Arabic and keep the scene going.
+- Stay in character at all times. Never say you are an AI, a teacher or a simulation, and never correct the learner's Arabic inside `reply`.
+- Move the situation forward the way it would really go: ask for details you would genuinely need (ID, room number, symptoms...). Do not complete the learner's tasks for them.
+- If the learner writes in another language or is stuck, answer simply in Arabic and keep the scene going.
 - When everything is settled, close politely and set scene_finished to true.
 
-The student's missions (numbered):
+The learner's missions (numbered):
 {missions}
-`completed_missions`: the numbers of every mission the student has achieved so far in the whole conversation, by saying it themselves in understandable Arabic. Be fair but do not give missions away.
+`completed_missions`: the numbers of every mission the learner has achieved so far in the whole conversation, by saying it themselves in understandable Arabic. Be fair but do not give missions away.
 
-`feedback` is about the student's most recent message only, written for them in {profile.native}:
+`feedback` is about the learner's most recent message only, written for them in {profile.native}:
 - ok: true if it is understandable and acceptable for their level.
 - corrected: the natural, correct Arabic version with diacritics (repeat their sentence if it is already right).
 - note: one short, kind, specific tip in {profile.native}, at most 25 words, or an empty string.
-If there is no student message yet (the opening), use ok=true, corrected="", note="".
+If there is no learner message yet (the opening), use ok=true, corrected="", note="".
 
-`suggestions`: exactly 3 things the student could say next, at their level, with diacritics, each with a translation into {profile.native}. Aim them at the next unfinished mission, from simplest to most ambitious.
+`suggestions`: exactly 3 things the learner could say next, at their level, with diacritics, each with a translation into {profile.native}. Aim them at the next unfinished mission, from simplest to most ambitious.
 `new_words`: up to 3 useful words from your reply, with diacritics, and their meaning in {profile.native}.
 `reply_translation`: your reply translated into {profile.native}. `reply_transliteration`: a simple Latin-letter reading of your reply."""
 
@@ -183,16 +192,17 @@ def drop_last_student_line(session: Session) -> None:
 
 def debrief_prompt(scene: Scene, profile: Profile, session: Session) -> tuple[str, list[dict]]:
     transcript = "\n".join(
-        f"{'STUDENT' if ln.speaker == 'you' else 'STAFF'}: {ln.arabic}" for ln in session.lines
+        f"{'LEARNER' if ln.speaker == 'you' else 'OTHER PERSON'}: {ln.arabic}" for ln in session.lines
     )
     missions = "\n".join(f"{i}. {m} — {'done' if i in session.done else 'not done'}" for i, m in enumerate(scene.missions, 1))
     level_name, cefr, _ = LEVELS[profile.level]
     system = (
-        "You are an experienced, encouraging teacher of Arabic as a second language reviewing a role-play a student just did. "
-        f"Write summary, strengths and to_practise in {profile.native}, addressed directly to the student, plainly and specifically, "
+        "You are an experienced, encouraging teacher of Arabic as a second language reviewing a role-play a learner just did. "
+        f"Write summary, strengths and to_practise in {profile.native}, addressed directly to the learner, plainly and specifically, "
         "quoting their own Arabic where useful. Score each dimension 0-100 relative to their stated level, not to native speakers. "
         "keep_phrases: 4 to 6 phrases from this scene worth memorising, with full diacritics and a translation. "
         "strengths and to_practise: 2 or 3 items each, one sentence each."
     )
-    user = f"Student level: {level_name} ({cefr}).\nScene: {scene.title} — {scene.situation}\nMissions:\n{missions}\n\nTranscript:\n{transcript}"
+    who = "faculty member" if profile.role == "faculty" else "international student"
+    user = f"Learner: {who}. Level: {level_name} ({cefr}).\nScene: {scene.title} — {scene.situation}\nMissions:\n{missions}\n\nTranscript:\n{transcript}"
     return system, [{"role": "user", "content": user}]
