@@ -28,6 +28,7 @@ GEMINI_CHAT_HINTS = ["flash"]  # picks the newest non-lite "flash" model the key
 STT_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo"]
 TTS_MODEL = "canopylabs/orpheus-arabic-saudi"
 TTS_MAX_CHARS = 190
+TERMS_URL = "https://console.groq.com/playground?model=canopylabs%2Forpheus-arabic-saudi"
 
 
 class ServiceError(Exception):
@@ -65,15 +66,15 @@ def _secret(name: str) -> str:
         value = st.secrets.get(name, "")
     except Exception:  # no secrets file
         value = ""
-    return (value or os.environ.get(name, "")).strip()
+    return str(value or os.environ.get(name, "") or "").strip()
 
 
 def list_models(base: str, key: str, timeout: float = 8.0) -> list[str]:
     try:
         r = requests.get(f"{base}/models", headers={"Authorization": f"Bearer {key}"}, timeout=timeout)
         r.raise_for_status()
-        return [m.get("id", "") for m in r.json().get("data", [])]
-    except (requests.RequestException, ValueError):
+        return [m.get("id", "") for m in r.json().get("data", []) if isinstance(m, dict)]
+    except (requests.RequestException, ValueError, AttributeError, TypeError):
         return []
 
 
@@ -159,10 +160,10 @@ def _post_chat(p: Provider, model: str, messages: list[dict], schema: type[BaseM
     if r.status_code in (401, 403):
         raise ServiceError("bad_key")
     if r.status_code >= 400:
-        raise ServiceError(f"http_{r.status_code}: {r.text[:200]}")
+        raise ServiceError(f"http_{r.status_code}", _error_message(r))
     try:
         return r.json()["choices"][0]["message"]["content"] or ""
-    except (KeyError, IndexError, ValueError) as exc:
+    except (KeyError, IndexError, ValueError, TypeError) as exc:
         raise ServiceError("bad_response") from exc
 
 
@@ -223,9 +224,11 @@ def transcribe(chain: list[Provider], audio: bytes, filename: str = "speech.wav"
             if r.status_code == 429:
                 last = ServiceError("rate_limited")
                 continue
+            if r.status_code in (401, 403):
+                raise ServiceError("bad_key", _error_message(r))
             r.raise_for_status()
-            return (r.json().get("text") or "").strip()
-        except (requests.RequestException, ValueError):
+            return str(r.json().get("text") or "").strip()
+        except (requests.RequestException, ValueError, AttributeError, TypeError):
             last = ServiceError("stt_failed")
     raise last
 
@@ -270,7 +273,7 @@ def speak(chain: list[Provider], text: str, voice: str, timeout: float = 30.0) -
     """Saudi-Arabic speech for `text` (WAV bytes). Raises ServiceError if unavailable."""
     groq = next((p for p in chain if p.name == "Groq"), None)
     if not groq:
-        raise ServiceError("no_tts")
+        raise ServiceError("no_tts", "The Saudi voice needs a Groq key.")
     blobs = []
     for chunk in chunk_for_tts(text):
         try:
@@ -283,13 +286,20 @@ def speak(chain: list[Provider], text: str, voice: str, timeout: float = 30.0) -
         except requests.RequestException as exc:
             raise ServiceError("tts_failed", "Couldn't reach Groq's speech service.") from exc
         if r.status_code >= 400:
-            raise ServiceError("tts_failed", f"Groq said ({r.status_code}): {_error_message(r)}")
+            msg = _error_message(r)
+            if "terms" in msg.lower():
+                raise ServiceError("tts_terms", TERMS_URL)
+            if r.status_code == 429:
+                raise ServiceError("tts_busy", "Groq's speech service is busy for a moment.")
+            # 400/401/403/404 won't fix themselves by trying again with the same key
+            code = "tts_off" if r.status_code in (400, 401, 403, 404) else "tts_failed"
+            raise ServiceError(code, f"Groq said ({r.status_code}): {msg}")
         if not r.content.startswith(b"RIFF"):
             raise ServiceError("tts_failed", "Groq's speech service returned something that isn't audio.")
         blobs.append(r.content)
     if not blobs:
-        raise ServiceError("tts_failed")
+        raise ServiceError("tts_failed", "There was nothing to read aloud.")
     try:
         return join_wavs(blobs)
-    except wave.Error as exc:
-        raise ServiceError("tts_failed") from exc
+    except (wave.Error, EOFError, ValueError) as exc:
+        raise ServiceError("tts_failed", "The Saudi voice came back in a form that couldn't be played.") from exc

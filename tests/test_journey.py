@@ -104,4 +104,58 @@ def test_tts_sends_lowercase_voice_and_explains_failure(monkeypatch):
     chain = [llm.Provider("Groq", llm.GROQ_BASE, "k", ["m"])]
     with pytest.raises(llm.ServiceError) as exc:
         llm.speak(chain, "مَرْحَبًا", "Noura")
-    assert sent[0]["voice"] == "noura" and "terms acceptance" in exc.value.detail and str(exc.value) == "tts_failed"
+    assert sent[0]["voice"] == "noura" and str(exc.value) == "tts_terms" and exc.value.detail == llm.TERMS_URL
+
+
+@pytest.mark.parametrize("status,code", [(401, "tts_off"), (429, "tts_busy"), (503, "tts_failed")])
+def test_tts_failures_are_classified(monkeypatch, status, code):
+    class R:
+        status_code = status
+        content = b""
+        text = "nope"
+
+        def json(self):
+            raise ValueError
+
+    monkeypatch.setattr(llm.requests, "post", lambda *a, **k: R())
+    with pytest.raises(llm.ServiceError) as exc:
+        llm.speak([llm.Provider("Groq", llm.GROQ_BASE, "k", ["m"])], "مَرْحَبًا", "fahad")
+    assert str(exc.value) == code
+
+
+def test_journey_tolerates_damaged_rows():
+    rows = [{"scene_id": "x", "overall": None, "points": "oops", "created": "not a date", "missions_total": None},
+            {"scene_id": "y", "overall": "90", "points": 12, "created": "2026-01-01T10:00:00"}]
+    assert journey.total_points(rows) == 12 and journey.best_scores(rows) == {"x": 0, "y": 90}
+    assert journey.longest_streak(rows) == 1 and len(journey.badges(rows)) == 16
+    pts, _ = journey.points_for({"scene_id": "z", "missions_done": None, "overall": None, "created": "bad"}, rows)
+    assert pts >= 0
+
+
+def test_store_errors_become_store_errors(tmp_path):
+    db = store.SQLiteStore(tmp_path / "s.db")
+    db._db.close()
+    with pytest.raises(store.StoreError):
+        db.get_user("amina")
+    assert not store.check_password("x", "", "") and not store.check_password("x", "zz-not-hex", "abc")
+
+
+def test_unwritable_database_falls_back_to_memory(monkeypatch, tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    monkeypatch.delenv("DARB_DB", raising=False)
+    db = store.open_store(sqlite_path=blocker / "sub" / "darb.db")  # parent is a file, so the folder can't be made
+    db.create_user("amina", "Amina", *store.hash_password("secret1"))
+    assert db.get_user("amina")["display"] == "Amina"
+
+
+def test_supabase_non_json_reply_is_a_store_error(monkeypatch):
+    class R:
+        status_code = 200
+
+        def json(self):
+            raise ValueError
+
+    monkeypatch.setattr(store.requests, "request", lambda *a, **k: R())
+    with pytest.raises(store.StoreError):
+        store.SupabaseStore("https://x.supabase.co", "k").get_user("amina")

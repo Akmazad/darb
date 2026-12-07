@@ -149,8 +149,7 @@ def test_full_conversation_flow(fake):
     assert s.done == {1}
 
     # a suggestion pill sends a message too
-    pill_key = f"sugg_{len(s.lines)}"
-    at.pills(key=pill_key).set_value("شُكْرًا").run()
+    at.pills(key="sugg").set_value("شُكْرًا").run()
     ok(at)
     at.chat_input(key="composer").set_value("شكرا جزيلا").run()
     ok(at)
@@ -266,9 +265,84 @@ def test_sign_up_rejects_bad_input(fake):
     sign_up(at, user="x")
     assert at.session_state["user"] is None and "3–24" in at.session_state["auth_error"]
     sign_up(at, user="sam", pw="123")
-    assert at.session_state["user"] is None and "6 characters" in at.session_state["auth_error"]
+    assert at.session_state["user"] is None and "6 to 128 characters" in at.session_state["auth_error"]
     sign_up(at, user="sam")
     assert at.session_state["user"]["username"] == "sam"
     at.button(key="sign_out").click().run()
     sign_up(at, user="sam")
     assert at.session_state["user"] is None and "taken" in at.session_state["auth_error"]
+
+
+def test_failed_suggestion_is_not_resent_on_every_rerun(fake):
+    at = home("student")
+    at.button(key="start_registrar").click().run()
+    calls = fake["n"]
+    fake["fail"] = "rate_limited"
+    at.pills(key="sugg").set_value("شُكْرًا").run()
+    ok(at)
+    assert at.session_state["error"]["code"] == "rate_limited"
+    fake["fail"] = None
+    at.run()  # an ordinary rerun must not send the same suggestion again
+    ok(at)
+    assert fake["n"] == calls and at.session_state["session"].student_turns == 0
+    at.button(key="retry").click().run()
+    ok(at)
+    assert at.session_state["session"].student_turns == 1
+
+
+def test_failed_opening_can_be_retried(fake):
+    at = home("student")
+    fake["fail"] = "network"
+    at.button(key="start_clinic").click().run()
+    ok(at)
+    assert at.session_state["session"].lines == [] and at.session_state["error"]["opening"]
+    fake["fail"] = None
+    at.button(key="retry_open").click().run()
+    ok(at)
+    assert at.session_state["session"].lines[0].speaker == "them" and at.session_state["error"] is None
+
+
+def test_empty_model_reply_is_treated_as_an_error(fake, monkeypatch):
+    at = home("student")
+    at.button(key="start_library").click().run()
+    blank = coach.Turn.model_validate({**_turn(1).model_dump(), "reply": "  "})
+    monkeypatch.setattr(llm, "chat_json", lambda *a, **k: (blank, "Groq · fake"))
+    at.chat_input(key="composer").set_value("مرحبا").run()
+    ok(at)
+    assert at.session_state["error"]["code"] == "bad_response"
+    assert [ln.speaker for ln in at.session_state["session"].lines] == ["them"]
+
+
+def test_voice_terms_are_explained_once_and_not_retried(fake, monkeypatch):
+    tries = []
+
+    def refuse(*a, **k):
+        tries.append(1)
+        raise llm.ServiceError("tts_terms", llm.TERMS_URL)
+
+    monkeypatch.setattr(llm, "speak", refuse)
+    at = home("student")
+    at.button(key="start_registrar").click().run()
+    ok(at)
+    assert any("accepts the model's terms" in c.value for c in at.caption)
+    at.chat_input(key="composer").set_value("اريد احذف مقرر").run()
+    ok(at)
+    assert len(tries) == 1 and at.session_state["audio"]["code"] == "tts_terms"
+
+
+def test_damaged_saved_data_still_signs_in(fake):
+    import json as _json
+
+    from core import store
+    at = AppTest.from_file(ENTRY, default_timeout=30).run()
+    sign_up(at)
+    db = store.open_store()
+    db.update_user("amina", profile=_json.dumps({"level": "expert", "gender": "x", "native": "Klingon", "role": "dean"}),
+                   custom=_json.dumps({"bad": {"id": "bad"}, "worse": 5}))
+    at.button(key="sign_out").click().run() if at.button(key="sign_out") else None
+    at = AppTest.from_file(ENTRY, default_timeout=30).run()
+    sign_in(at)
+    ok(at)
+    p = at.session_state["profile"]
+    assert (p.level, p.gender, p.native, p.role) == ("starter", "m", "English", "")
+    assert at.session_state["custom"] == {}

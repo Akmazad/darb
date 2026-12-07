@@ -76,9 +76,11 @@ streamlit run streamlit_app.py
 Get a free key at <https://console.groq.com/keys>. Either paste it in the app under **Model & keys**, or put it in
 `.streamlit/secrets.toml`. Use `.streamlit/secrets.toml.example` as the template.
 
-> If the Saudi voice model isn't available with your key (Groq may ask you to accept its terms in the console first),
-> Darb shows the reason under the reply and offers your browser's Arabic voice instead. Microsoft Edge has good Arabic
-> voices built in. Some desktop browsers have none.
+> **Switch on the Saudi voice once.** Groq asks the admin of each account to accept the terms of the
+> `canopylabs/orpheus-arabic-saudi` model before it will speak. Open
+> <https://console.groq.com/playground?model=canopylabs%2Forpheus-arabic-saudi> while signed in, accept, and you're done.
+> Until then Darb says so under the reply, stops asking Groq for that key, and reads replies with your browser's Arabic
+> voice instead. Microsoft Edge has good Arabic voices built in. Some desktop browsers have none.
 
 ## Put it online (Streamlit Community Cloud, free)
 
@@ -157,7 +159,10 @@ pytest
 The UI tests run the whole app with a fake model: choosing student or faculty, filtering and searching situations,
 starting a scene, talking by text and by suggestion, finishing and reviewing, retrying after an error, and changing the
 display options. They also cover creating an account, signing out and back in with your progress restored, and
-building your own situation. Unit tests cover points, badges, streaks, both storage back ends and the speech fallback.
+building your own situation. They also cover recovery paths: an opening line or a suggestion that fails and is sent
+again, an empty model reply, a voice model that needs its terms accepted, and saved data that is damaged. Unit tests
+cover points, badges, streaks, both storage back ends (including a database that can't be written or a reply that
+isn't JSON) and the speech fallback.
 
 ## Adding a situation
 

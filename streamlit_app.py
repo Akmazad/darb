@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from dataclasses import asdict
+import re
+import secrets
+from dataclasses import asdict, fields
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -27,11 +30,24 @@ ERRORS = {
     "stt_failed": "Couldn't make out the recording. Try again a little closer to the mic, or type it.",
     "no_stt": "Voice input needs a Groq key. You can still type.",
     "empty_audio": "That recording was silent. Try again, or type your reply.",
+    "service": "The model service had a hiccup. Try again in a moment.",
 }
 
 
+def error_code(exc: Exception, fallback: str = "bad_response") -> str:
+    code = str(exc)
+    if code in ERRORS:
+        return code
+    return "service" if code.startswith("http_5") else fallback
+
+
+def plain(text: str, limit: int = 40) -> str:
+    """A display name safe to show in widget labels, which render Markdown."""
+    return re.sub(r"[\\`*_\[\]()<>#~|!{}$]", "", str(text or "")).strip()[:limit]
+
+
 def get_scene(scene_id: str):
-    return st.session_state.custom.get(scene_id) or BY_ID[scene_id]
+    return st.session_state.custom.get(scene_id) or BY_ID.get(scene_id)
 
 
 for k, v in {
@@ -51,10 +67,26 @@ def get_store():
 
 
 def sso_configured() -> bool:
+    """Google sign-in shows only when it can actually work: an [auth] section with its keys, and Authlib installed."""
     try:
-        return "auth" in st.secrets
+        auth = st.secrets.get("auth") or {}
+        ready = all(auth.get(k) for k in ("redirect_uri", "cookie_secret", "client_id", "client_secret", "server_metadata_url"))
     except Exception:  # noqa: BLE001 - no secrets file at all
         return False
+    if not ready:
+        return False
+    try:
+        import authlib  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def google_sign_in() -> None:
+    try:
+        st.login()
+    except Exception:  # noqa: BLE001 - misconfigured [auth] secrets
+        st.session_state.auth_error = "Google sign-in isn't set up correctly on this server. Use a username instead."
 
 
 def sso_user() -> dict | None:
@@ -70,12 +102,53 @@ def scene_to_json(sc: Scene) -> dict:
     return asdict(sc)
 
 
+SCENE_FIELDS = {f.name for f in fields(Scene)}
+PERSON_FIELDS = {f.name for f in fields(Person)}
+
+
 def scene_from_json(d: dict) -> Scene:
-    d = dict(d, male=Person(**d["male"]), female=Person(**d["female"]))
+    def person(p: dict) -> Person:
+        return Person(**{k: v for k, v in p.items() if k in PERSON_FIELDS})
+
+    d = {k: v for k, v in d.items() if k in SCENE_FIELDS}
+    d.update(male=person(d["male"]), female=person(d["female"]))
     for f in ("missions", "title_prefix"):
         d[f] = tuple(d[f])
     d["phrases"] = tuple(tuple(p) for p in d["phrases"])
+    if d.get("category") not in CATEGORIES:
+        d["category"] = "daily"
+    d["level"] = max(1, min(3, int(d.get("level") or 2)))
+    if not d["missions"]:
+        raise ValueError("a situation needs missions")
     return Scene(**d)
+
+
+def load_profile(raw: str | None, fallback: coach.Profile) -> coach.Profile:
+    saved = json.loads(raw or "{}")
+    if not isinstance(saved, dict) or not saved:
+        return fallback
+    p = coach.Profile(**{k: str(v) for k, v in saved.items() if k in coach.Profile.__dataclass_fields__ and v is not None})
+    if p.native not in coach.NATIVE_LANGUAGES:
+        p.native = "English"
+    if p.level not in coach.LEVELS:
+        p.level = "starter"
+    if p.gender not in ("m", "f"):
+        p.gender = "m"
+    if p.role not in ("", "student", "faculty"):
+        p.role = ""
+    p.name = p.name[:30]
+    return p
+
+
+def load_custom(raw: str | None) -> dict[str, Scene]:
+    saved = json.loads(raw or "{}")
+    out = {}
+    for k, v in (saved.items() if isinstance(saved, dict) else ()):
+        try:
+            out[k] = scene_from_json(v)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue  # skip one damaged situation rather than lose them all
+    return out
 
 
 def guest() -> bool:
@@ -85,21 +158,28 @@ def guest() -> bool:
 
 def enter(username: str, display: str, row: dict | None = None, is_guest: bool = False, sso: bool = False) -> None:
     """Start a signed-in (or guest) session, restoring the saved profile, situations and history."""
+    display = plain(display)
     st.session_state.user = {"username": username, "display": display, "guest": is_guest, "sso": sso}
-    profile, custom, attempts = coach.Profile(name=display.split(" ")[0] if display else ""), {}, []
+    profile = coach.Profile(name=display.split(" ")[0][:30] if display else "")
+    custom, attempts, problems = {}, [], False
     if row:
         try:
-            saved = json.loads(row.get("profile") or "{}")
-            profile = coach.Profile(**{k: v for k, v in saved.items() if k in coach.Profile.__dataclass_fields__}) if saved else profile
-            custom = {k: scene_from_json(v) for k, v in json.loads(row.get("custom") or "{}").items()}
+            profile = load_profile(row.get("profile"), profile)
+        except (ValueError, TypeError):
+            problems = True
+        try:
+            custom = load_custom(row.get("custom"))
+        except (ValueError, TypeError):
+            problems = True
+        try:
             attempts = get_store().attempts(username)
-        except (ValueError, TypeError, KeyError, store.StoreError):
-            st.session_state.account_note = "Some of your saved progress couldn't be loaded."
-    if profile.native not in coach.NATIVE_LANGUAGES:
-        profile.native = "English"
+        except store.StoreError:
+            problems = True
+    if problems:
+        st.session_state.account_note = "Some of your saved progress couldn't be loaded."
     st.session_state.update(profile=profile, custom=custom, attempts=attempts, view="home", session=None, debrief=None,
-                            saved_profile=None)
-    for k in ("p_name", "p_native", "p_level", "p_gender", "cat", "q"):
+                            saved_profile=None, error=None, audio=None, auth_error=None, create_error=None)
+    for k in ("p_name", "p_native", "p_level", "p_gender", "cat", "q", "c_desc", "c_who", "c_ex", "si_pw", "su_pw"):
         st.session_state.pop(k, None)
 
 
@@ -122,7 +202,7 @@ def save_custom() -> None:
 
 def do_sign_in() -> None:
     username = st.session_state.get("si_user", "").strip().lower()
-    password = st.session_state.get("si_pw", "")
+    password = st.session_state.pop("si_pw", "")
     try:
         row = get_store().get_user(username) if username else None
     except store.StoreError:
@@ -137,13 +217,13 @@ def do_sign_in() -> None:
 
 def do_sign_up() -> None:
     username = st.session_state.get("su_user", "").strip().lower()
-    display = st.session_state.get("su_name", "").strip()[:40]
-    password = st.session_state.get("su_pw", "")
+    display = plain(st.session_state.get("su_name", ""))
+    password = st.session_state.pop("su_pw", "")
     if not store.USERNAME.match(username):
         st.session_state.auth_error = "Usernames are 3–24 characters: letters, numbers, dots, dashes or underscores."
         return
-    if len(password) < 6:
-        st.session_state.auth_error = "Use a password of at least 6 characters."
+    if not 6 <= len(password) <= 128:
+        st.session_state.auth_error = "Use a password of 6 to 128 characters."
         return
     salt, digest = store.hash_password(password)
     try:
@@ -175,8 +255,12 @@ def sso_enter(info: dict) -> None:
         db = get_store()
         row = db.get_user(username)
         if not row:
-            db.create_user(username, info["name"] or info["email"].split("@")[0], "", "")
-            row = {"profile": "{}", "custom": "{}"}
+            try:
+                db.create_user(username, plain(info["name"]) or info["email"].split("@")[0], "", "")
+            except store.StoreError as exc:
+                if str(exc) != "taken":  # "taken": another tab created it a moment ago
+                    raise
+            row = db.get_user(username) or {"profile": "{}", "custom": "{}"}
     except store.StoreError:
         row = None
         st.session_state.account_note = "Signed in, but your saved progress couldn't be reached. Practice still works."
@@ -242,15 +326,27 @@ def go_home() -> None:
     st.session_state.error = None
 
 
+def key_id() -> str:
+    """Which Groq key is in use, without keeping the key itself."""
+    key = next((p.key for p in chain() if p.name == "Groq"), "")
+    return hashlib.sha256(key.encode()).hexdigest()[:16] if key else ""
+
+
 def make_audio(session: coach.Session, scene) -> None:
     idx = len(session.lines) - 1
     voice = scene.person(st.session_state.profile.gender).voice
-    why = ""
+    off = st.session_state.get("tts_off")
+    if off and off["key"] == key_id():  # this key can't use the Saudi voice: don't wait for the same refusal every turn
+        st.session_state.audio = {"idx": idx, "wav": None, "why": off["why"], "code": off["code"]}
+        return
+    wav, why, code = None, "", ""
     try:
         wav = llm.speak(chain(), session.lines[idx].arabic, voice)
     except llm.ServiceError as exc:
-        wav, why = None, exc.detail or "The Saudi voice isn't available with this key."
-    st.session_state.audio = {"idx": idx, "wav": wav, "why": why}
+        code, why = str(exc), exc.detail or "The Saudi voice isn't available right now."
+        if code in ("tts_terms", "tts_off", "no_tts"):
+            st.session_state.tts_off = {"key": key_id(), "why": why, "code": code}
+    st.session_state.audio = {"idx": idx, "wav": wav, "why": why, "code": code}
 
 
 def take_turn(student_text: str | None, spoken: bool = False) -> None:
@@ -263,13 +359,15 @@ def take_turn(student_text: str | None, spoken: bool = False) -> None:
         coach.add_student_line(session, student_text, spoken)
     try:
         turn, engine = llm.chat_json(chain(), coach.system_prompt(scene, profile), coach.model_messages(session), coach.Turn)
+        if not turn.reply.strip():
+            raise llm.ServiceError("bad_response")
     except llm.ServiceError as exc:
         if student_text is None:
             session.history.pop()
         else:
             coach.drop_last_student_line(session)
-        code = str(exc) if str(exc) in ERRORS else "bad_response"
-        st.session_state.error = {"code": code, "text": student_text}
+        st.session_state.error = {"code": error_code(exc), "text": student_text, "spoken": spoken,
+                                  "opening": student_text is None}
         return
     coach.apply_turn(session, turn, scene)
     session.engine = engine
@@ -296,10 +394,10 @@ def account_menu() -> None:
     pts = journey.total_points(st.session_state.attempts)
     label = f"{user['display'] or 'Guest'} · {pts} pts"
     with st.popover(label, icon=":material/person:", width="stretch"):
-        (_, name, name_ar), nxt = journey.rank(pts)
+        (low, name, name_ar), nxt = journey.rank(pts)
         html(f'<div class="d-acct"><span class="ar">{name_ar}</span><b>{name}</b> · {pts} points</div>')
         if nxt:
-            st.progress(min(1.0, pts / nxt[0]), text=f"{nxt[0] - pts} points to {nxt[1]}")
+            st.progress(rank_progress(pts, low, nxt[0]), text=f"{nxt[0] - pts} points to {nxt[1]}")
         st.button("My journey", key="open_journey", icon=":material/military_tech:", width="stretch",
                   on_click=lambda: st.session_state.update(view="journey"))
         if user.get("guest"):
@@ -307,6 +405,11 @@ def account_menu() -> None:
             st.button("Sign in to keep progress", key="guest_signin", icon=":material/login:", width="stretch", on_click=sign_out)
         else:
             st.button("Sign out", key="sign_out", icon=":material/logout:", width="stretch", on_click=sign_out)
+
+
+def rank_progress(pts: int, low: int, high: int) -> float:
+    """How far through the current rank, 0 to 1."""
+    return max(0.0, min(1.0, (pts - low) / max(1, high - low)))
 
 
 def top_bar() -> None:
@@ -350,11 +453,14 @@ def show_error() -> None:
         return
     with st.container(horizontal=True, vertical_alignment="center"):
         st.warning(ERRORS.get(err["code"], ERRORS["bad_response"]), icon=":material/info:")
-        if err.get("text") and err["code"] not in ("no_key", "bad_key"):
+        if err.get("opening"):  # the other person never spoke: let them try to start again (after fixing a key, too)
+            st.button("Try again", key="retry_open", icon=":material/refresh:",
+                      on_click=lambda: st.session_state.update(error=None, needs_opening=True))
+        elif err.get("text") and err["code"] not in ("no_key", "bad_key"):
             if st.button("Send again", key="retry", icon=":material/refresh:"):
                 st.session_state.error = None
                 with st.spinner("Sending…"):
-                    take_turn(err["text"])
+                    take_turn(err["text"], err.get("spoken", False))
                 st.rerun()
 
 
@@ -389,19 +495,20 @@ def signin_view() -> None:
         if mode == "in":
             with st.form("f_signin", border=False):
                 st.text_input("Username", key="si_user", autocomplete="username")
-                st.text_input("Password", type="password", key="si_pw", autocomplete="current-password")
+                st.text_input("Password", type="password", key="si_pw", max_chars=128, autocomplete="current-password")
                 st.form_submit_button("Sign in", key="do_signin", type="primary", width="stretch", on_click=do_sign_in)
         else:
             with st.form("f_signup", border=False):
                 st.text_input("Your name", key="su_name", max_chars=40, placeholder="How we greet you")
                 st.text_input("Choose a username", key="su_user", max_chars=24, help="3–24 letters, numbers, dots, dashes or underscores")
                 st.text_input("Choose a password", type="password", key="su_pw", help="At least 6 characters",
-                              autocomplete="new-password")
+                              max_chars=128, autocomplete="new-password")
                 st.form_submit_button("Create account", key="do_signup", type="primary", width="stretch", on_click=do_sign_up)
         if st.session_state.get("auth_error"):
             st.warning(st.session_state.auth_error, icon=":material/info:")
         if sso_configured():
-            st.button("Continue with Google", key="sso", icon=":material/account_circle:", width="stretch", on_click=st.login)
+            st.button("Continue with Google", key="sso", icon=":material/account_circle:", width="stretch",
+                      on_click=google_sign_in)
         html('<div class="d-or"><span>or</span></div>')
         st.button("Try it as a guest", key="guest", icon=":material/arrow_forward:", type="tertiary", width="stretch",
                   on_click=do_guest, help="Nothing is saved after you close the tab.")
@@ -458,13 +565,13 @@ def build_custom(profile: coach.Profile) -> None:
     with st.spinner("Setting the scene…"):
         try:
             data, _ = llm.chat_json(chain(), system, msgs, coach.CustomScene)
-            sid = f"custom_{datetime.now():%Y%m%d%H%M%S}"
+            sid = f"custom_{datetime.now():%Y%m%d%H%M%S}_{secrets.token_hex(2)}"
             scene = make_scene(sid, profile.role or "student", title=data.title, title_ar=data.title_ar, place=data.place,
                                role=data.role, situation=data.situation, missions=data.missions,
                                phrases=[(p.arabic, p.translation) for p in data.phrases], category=data.category,
                                level=data.level, formal_title=data.formal_title)
         except llm.ServiceError as exc:
-            st.session_state.create_error = ERRORS.get(str(exc), ERRORS["bad_response"])
+            st.session_state.create_error = ERRORS[error_code(exc)]
             return
         except (ValueError, TypeError):
             st.session_state.create_error = ERRORS["bad_response"]
@@ -656,12 +763,29 @@ b.addEventListener("click", () => {
 </script></body></html>"""
 
 
-def browser_voice(text: str, why: str = "") -> None:
+def voice_note(code: str, why: str) -> str:
+    if code == "tts_terms":
+        return ("Reading with your browser's voice. To switch on the Saudi voice, the admin of this Groq account accepts "
+                f"the model's terms once, here: [Groq console]({llm.TERMS_URL}). Then start the situation again.")
+    if code == "tts_busy":
+        return "Reading with your browser's voice: the Saudi voice is busy for a moment."
+    if code == "no_tts":
+        return "Reading with your browser's voice. The Saudi voice needs a Groq key."
+    return f"Reading with your browser's voice. The Saudi voice didn't load: {why}" if why else ""
+
+
+def browser_voice(text: str, note: str = "") -> None:
     # The reply is model output: it only ever enters the page as a JSON string literal, with "<" escaped.
-    literal = json.dumps(text, ensure_ascii=True).replace("<", "\u003c")
+    literal = json.dumps(text, ensure_ascii=True).replace("<", "\\u003c").replace(">", "\\u003e")
     st.iframe(BROWSER_VOICE.replace("__TEXT__", literal), height=44)
-    if why:
-        st.caption(f"Using your browser's voice. The Saudi voice didn't load: {why}")
+    if note:
+        st.caption(note)
+
+
+def take_pick() -> None:
+    """A tapped suggestion is said once; the pills reset so a failed send can't repeat itself on every rerun."""
+    st.session_state.picked = st.session_state.get("sugg")
+    st.session_state.sugg = None
 
 
 def scene_view() -> None:
@@ -726,15 +850,14 @@ def scene_view() -> None:
                          alt=f"{person.name_en} speaking")
                 st.session_state.last_autoplay = (session.scene_id, audio["idx"])
             else:
-                browser_voice(session.lines[-1].arabic, audio.get("why", ""))
+                browser_voice(session.lines[-1].arabic, voice_note(audio.get("code", ""), audio.get("why", "")))
         show_error()
 
-        picked = None
         if session.suggestions and not session.finished:
             labels = {s.arabic: s.translation for s in session.suggestions}
             with st.expander("Not sure what to say?", icon=":material/lightbulb:", expanded=profile.level == "starter"):
-                picked = st.pills("Tap one to say it", list(labels), key=f"sugg_{len(session.lines)}",
-                                  format_func=lambda a: a if harakat else coach.strip_harakat(a))
+                st.pills("Tap one to say it", list(labels), key="sugg", on_change=take_pick,
+                         format_func=lambda a: a if harakat else coach.strip_harakat(a))
                 for a, t in labels.items():
                     st.caption(f"{coach.strip_harakat(a)} — {t}")
 
@@ -742,6 +865,7 @@ def scene_view() -> None:
                               max_chars=400, disabled=not chain())
 
     text, spoken = None, False
+    picked = st.session_state.pop("picked", None)
     if picked:
         text = picked
     elif value is not None:
@@ -754,7 +878,7 @@ def scene_view() -> None:
                 try:
                     heard = llm.transcribe(chain(), rec.getvalue())
                 except llm.ServiceError as exc:
-                    st.session_state.error = {"code": str(exc) if str(exc) in ERRORS else "stt_failed", "text": None}
+                    st.session_state.error = {"code": error_code(exc, "stt_failed"), "text": None}
                     st.rerun()
             if not heard:
                 st.session_state.error = {"code": "empty_audio", "text": None}
@@ -794,7 +918,7 @@ def debrief_view() -> None:
             try:
                 st.session_state.debrief, _ = llm.chat_json(chain(), system, msgs, coach.Debrief)
             except llm.ServiceError as exc:
-                st.warning(ERRORS.get(str(exc), ERRORS["bad_response"]), icon=":material/info:")
+                st.warning(ERRORS[error_code(exc)], icon=":material/info:")
                 with st.container(horizontal=True):
                     st.button("Try again", icon=":material/refresh:", key="retry_debrief")
                     st.button("Back to the conversation", key="back_conv", on_click=lambda: st.session_state.update(view="scene"))
@@ -849,19 +973,24 @@ def debrief_view() -> None:
 # ---------------------------------------------------------------- journey
 
 
+def day_label(iso) -> str:
+    d = journey.day_of(iso)
+    return "—" if d == journey.date.min else f"{d:%d %b}"
+
+
 def journey_view() -> None:
     top_bar()
     st.button("All situations", icon=":material/arrow_back:", on_click=go_home, type="tertiary", key="back_journey")
     attempts = st.session_state.attempts
     pts = journey.total_points(attempts)
-    (_, name, name_ar), nxt = journey.rank(pts)
+    (low, name, name_ar), nxt = journey.rank(pts)
     user = st.session_state.user or {}
     html(f"""<div class="d-scene-head"><div><p class="d-kicker">Your journey</p><h2>{escape(name)}</h2>
              <div class="sub">{escape(user.get('display') or 'Guest')} · {pts} points
              {'· ' + str(nxt[0] - pts) + ' to ' + escape(nxt[1]) if nxt else '· top rank'}</div></div>
              <div class="ar">{name_ar}</div></div>""")
     if nxt:
-        st.progress(min(1.0, pts / nxt[0]))
+        st.progress(rank_progress(pts, low, nxt[0]))
     best = journey.best_scores(attempts)
     words = sum(int(a.get("words") or 0) for a in attempts)
     stats = [("Points", pts), ("Day streak", journey.streak(attempts)), ("Situations", len(best)),
@@ -880,8 +1009,9 @@ def journey_view() -> None:
         html('<div class="d-empty">Finish a situation and it will show up here, with your points.</div>')
     else:
         rows = "".join(
-            f"<tr><td>{journey.day_of(a['created']):%d %b}</td><td>{escape(a['title'])}</td>"
-            f"<td>{a['missions_done']}/{a['missions_total']}</td><td>{a['overall']}</td><td>+{a['points']}</td></tr>"
+            f"<tr><td>{day_label(a.get('created'))}</td><td>{escape(str(a.get('title') or 'A situation'))}</td>"
+            f"<td>{journey.n(a.get('missions_done'))}/{journey.n(a.get('missions_total'))}</td>"
+            f"<td>{journey.n(a.get('overall'))}</td><td>+{journey.n(a.get('points'))}</td></tr>"
             for a in reversed(attempts[-30:]))
         html(f'<table class="d-hist"><thead><tr><th>Day</th><th>Situation</th><th>Missions</th><th>Score</th>'
              f'<th>Points</th></tr></thead><tbody>{rows}</tbody></table>')
@@ -901,6 +1031,8 @@ if note := st.session_state.pop("account_note", None):
 view = st.session_state.view
 if st.session_state.user is None:
     view = "signin"
-elif view in ("scene", "debrief") and st.session_state.session is None:
+elif view in ("scene", "debrief") and (st.session_state.session is None
+                                      or get_scene(st.session_state.session.scene_id) is None):
     view = st.session_state.view = "home"
+    st.session_state.session = None
 {"signin": signin_view, "home": home, "scene": scene_view, "debrief": debrief_view, "journey": journey_view}[view]()

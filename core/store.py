@@ -39,7 +39,12 @@ def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
 
 
 def check_password(password: str, salt: str, digest: str) -> bool:
-    return hmac.compare_digest(hash_password(password, salt)[1], digest or "")
+    if not salt or not digest:  # accounts made with Google sign-in have no password
+        return False
+    try:
+        return hmac.compare_digest(hash_password(password, salt)[1], digest)
+    except (ValueError, TypeError):  # a damaged salt
+        return False
 
 
 def now_iso() -> str:
@@ -51,8 +56,9 @@ def now_iso() -> str:
 
 class SQLiteStore:
     def __init__(self, path: str | Path):
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(str(path), check_same_thread=False)
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(str(path), check_same_thread=False, timeout=10)
         self._db.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         with self._lock, self._db:
@@ -67,35 +73,39 @@ class SQLiteStore:
                 CREATE INDEX IF NOT EXISTS attempts_user ON attempts(username);
             """)
 
-    def get_user(self, username: str) -> dict | None:
-        with self._lock:
-            row = self._db.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
-        return dict(row) if row else None
-
-    def create_user(self, username: str, display: str, salt: str, pw_hash: str) -> None:
+    def _run(self, sql: str, args: tuple = (), write: bool = False) -> list[sqlite3.Row]:
         try:
-            with self._lock, self._db:
-                self._db.execute("INSERT INTO users (username, display, salt, pw_hash, created) VALUES (?, ?, ?, ?, ?)",
-                                 (username, display, salt, pw_hash, now_iso()))
+            with self._lock:
+                if write:
+                    with self._db:
+                        self._db.execute(sql, args)
+                    return []
+                return self._db.execute(sql, args).fetchall()
         except sqlite3.IntegrityError as exc:
             raise StoreError("taken") from exc
+        except sqlite3.Error as exc:  # locked, read-only, disk full, damaged file
+            raise StoreError("offline") from exc
+
+    def get_user(self, username: str) -> dict | None:
+        rows = self._run("SELECT * FROM users WHERE username = ?", (username,))
+        return dict(rows[0]) if rows else None
+
+    def create_user(self, username: str, display: str, salt: str, pw_hash: str) -> None:
+        self._run("INSERT INTO users (username, display, salt, pw_hash, created) VALUES (?, ?, ?, ?, ?)",
+                  (username, display, salt, pw_hash, now_iso()), write=True)
 
     def update_user(self, username: str, **fields) -> None:
         cols = [c for c in fields if c in ("display", "profile", "custom")]
-        if not cols:
-            return
-        with self._lock, self._db:
-            self._db.execute(f"UPDATE users SET {', '.join(c + ' = ?' for c in cols)} WHERE username = ?",
-                             (*[fields[c] for c in cols], username))
+        if cols:
+            self._run(f"UPDATE users SET {', '.join(c + ' = ?' for c in cols)} WHERE username = ?",
+                      (*[fields[c] for c in cols], username), write=True)
 
     def add_attempt(self, username: str, attempt: dict) -> None:
-        with self._lock, self._db:
-            self._db.execute(f"INSERT INTO attempts (username, {', '.join(ATTEMPT_FIELDS)}) VALUES (?{', ?' * len(ATTEMPT_FIELDS)})",
-                             (username, *[attempt.get(f) for f in ATTEMPT_FIELDS]))
+        self._run(f"INSERT INTO attempts (username, {', '.join(ATTEMPT_FIELDS)}) VALUES (?{', ?' * len(ATTEMPT_FIELDS)})",
+                  (username, *[attempt.get(f) for f in ATTEMPT_FIELDS]), write=True)
 
     def attempts(self, username: str) -> list[dict]:
-        with self._lock:
-            rows = self._db.execute("SELECT * FROM attempts WHERE username = ? ORDER BY created, id", (username,)).fetchall()
+        rows = self._run("SELECT * FROM attempts WHERE username = ? ORDER BY created, id", (username,))
         return [{k: r[k] for k in ATTEMPT_FIELDS} for r in rows]
 
 
@@ -122,8 +132,17 @@ class SupabaseStore:
             raise StoreError(f"http_{r.status_code}")
         return r
 
+    def _rows(self, r: requests.Response) -> list[dict]:
+        try:
+            rows = r.json()
+        except ValueError as exc:
+            raise StoreError("bad_response") from exc
+        if not isinstance(rows, list):
+            raise StoreError("bad_response")
+        return [row for row in rows if isinstance(row, dict)]
+
     def get_user(self, username: str) -> dict | None:
-        rows = self._call("GET", "users", {"username": f"eq.{username}", "select": "*"}).json()
+        rows = self._rows(self._call("GET", "users", {"username": f"eq.{username}", "select": "*"}))
         return rows[0] if rows else None
 
     def create_user(self, username: str, display: str, salt: str, pw_hash: str) -> None:
@@ -140,15 +159,19 @@ class SupabaseStore:
                    prefer="return=minimal")
 
     def attempts(self, username: str) -> list[dict]:
-        rows = self._call("GET", "attempts", {"username": f"eq.{username}", "select": ",".join(ATTEMPT_FIELDS),
-                                              "order": "created.asc,id.asc"}).json()
+        rows = self._rows(self._call("GET", "attempts", {"username": f"eq.{username}", "select": ",".join(ATTEMPT_FIELDS),
+                                                         "order": "created.asc,id.asc"}))
         return [{k: r.get(k) for k in ATTEMPT_FIELDS} for r in rows]
 
 
 def open_store(supabase_url: str = "", supabase_key: str = "", sqlite_path: str | Path = "data/darb.db"):
     if supabase_url and supabase_key:
         return SupabaseStore(supabase_url, supabase_key)
-    return SQLiteStore(os.environ.get("DARB_DB") or sqlite_path)
+    try:
+        return SQLiteStore(os.environ.get("DARB_DB") or sqlite_path)
+    except (OSError, sqlite3.Error):
+        # A read-only or full disk: keep the app usable, with accounts kept in memory until the server restarts.
+        return SQLiteStore(":memory:")
 
 
 def dumps(obj) -> str:

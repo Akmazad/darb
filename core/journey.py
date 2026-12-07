@@ -35,8 +35,22 @@ class Badge:
     earned: bool
 
 
+def n(value) -> int:
+    """A whole number from a stored field, treating missing or damaged values as 0."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def day_of(iso: str) -> date:
-    return datetime.fromisoformat(iso).astimezone(RIYADH).date()
+    try:
+        moment = datetime.fromisoformat(str(iso))
+    except ValueError:
+        return date.min
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(RIYADH).date()
 
 
 def today() -> date:
@@ -45,24 +59,24 @@ def today() -> date:
 
 def points_for(attempt: dict, previous: list[dict]) -> tuple[int, list[tuple[str, int]]]:
     """Points for one finished conversation, with the reasons, given everything before it."""
-    parts = [("Missions done", 10 * int(attempt["missions_done"])),
-             ("Review score", max(0, min(100, int(attempt["overall"]))) // 5)]
-    if attempt["missions_total"] and attempt["missions_done"] >= attempt["missions_total"]:
+    parts = [("Missions done", 10 * n(attempt.get("missions_done"))),
+             ("Review score", max(0, min(100, n(attempt.get("overall")))) // 5)]
+    if n(attempt.get("missions_total")) and n(attempt.get("missions_done")) >= n(attempt.get("missions_total")):
         parts.append(("All missions", 10))
-    if all(p["scene_id"] != attempt["scene_id"] for p in previous):
+    if all(p.get("scene_id") != attempt.get("scene_id") for p in previous):
         parts.append(("New situation", 15))
     if attempt.get("custom"):
         parts.append(("Your own situation", 5))
     if attempt.get("spoken"):
-        parts.append(("Spoke out loud", min(10, 2 * int(attempt["spoken"]))))
-    if all(day_of(p["created"]) != day_of(attempt["created"]) for p in previous):
+        parts.append(("Spoke out loud", min(10, 2 * n(attempt["spoken"]))))
+    if all(day_of(p.get("created")) != day_of(attempt.get("created")) for p in previous):
         parts.append(("First practice today", 5))
     parts = [(name, n) for name, n in parts if n > 0]
     return sum(n for _, n in parts), parts
 
 
 def total_points(attempts: list[dict]) -> int:
-    return sum(int(a.get("points") or 0) for a in attempts)
+    return sum(n(a.get("points")) for a in attempts)
 
 
 def rank(points: int) -> tuple[tuple[int, str, str], tuple[int, str, str] | None]:
@@ -77,7 +91,7 @@ def rank(points: int) -> tuple[tuple[int, str, str], tuple[int, str, str] | None
 
 def streak(attempts: list[dict], on: date | None = None) -> int:
     """Consecutive days with practice, ending today (or yesterday, so it isn't lost before today's session)."""
-    days = {day_of(a["created"]) for a in attempts}
+    days = {day_of(a.get("created")) for a in attempts}
     d = on or today()
     if d not in days:
         d -= timedelta(days=1)
@@ -91,12 +105,12 @@ def streak(attempts: list[dict], on: date | None = None) -> int:
 def best_scores(attempts: list[dict]) -> dict[str, int]:
     best: dict[str, int] = {}
     for a in attempts:
-        best[a["scene_id"]] = max(best.get(a["scene_id"], 0), int(a["overall"]))
+        best[a.get("scene_id")] = max(best.get(a.get("scene_id"), 0), n(a.get("overall")))
     return best
 
 
 def longest_streak(attempts: list[dict]) -> int:
-    days = sorted({day_of(a["created"]) for a in attempts})
+    days = sorted({day_of(a.get("created")) for a in attempts} - {date.min})
     best = run = 0
     prev = None
     for d in days:
@@ -106,18 +120,18 @@ def longest_streak(attempts: list[dict]) -> int:
 
 
 def badges(attempts: list[dict]) -> list[Badge]:
-    scenes = {a["scene_id"] for a in attempts}
+    scenes = {a.get("scene_id") for a in attempts}
     by_cat: dict[str, set[str]] = {}
     for a in attempts:
-        by_cat.setdefault(a["category"], set()).add(a["scene_id"])
-    spoken = sum(int(a.get("spoken") or 0) for a in attempts)
-    words = sum(int(a.get("words") or 0) for a in attempts)
+        by_cat.setdefault(a.get("category"), set()).add(a.get("scene_id"))
+    spoken = sum(n(a.get("spoken")) for a in attempts)
+    words = sum(n(a.get("words")) for a in attempts)
     longest = longest_streak(attempts)
     out = [
         Badge("first", "First conversation", "Finish any situation", bool(attempts)),
         Badge("full", "Mission complete", "Tick off every mission in a situation",
-              any(a["missions_total"] and a["missions_done"] >= a["missions_total"] for a in attempts)),
-        Badge("high", "High marks", "Score 85 or more in a review", any(int(a["overall"]) >= 85 for a in attempts)),
+              any(n(a.get("missions_total")) and n(a.get("missions_done")) >= n(a.get("missions_total")) for a in attempts)),
+        Badge("high", "High marks", "Score 85 or more in a review", any(n(a.get("overall")) >= 85 for a in attempts)),
         Badge("voice", "Spoke up", "Say 10 things out loud with the microphone", spoken >= 10),
         Badge("explorer", "Explorer", "Practise 5 different situations", len(scenes) >= 5),
         Badge("seasoned", "Seasoned", "Practise 15 different situations", len(scenes) >= 15),
