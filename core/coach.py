@@ -98,6 +98,7 @@ class Session:
     suggestions: list[Suggestion] = field(default_factory=list)
     finished: bool = False
     engine: str = ""
+    award: dict | None = None  # points and badges given when the review was saved
 
     @property
     def student_turns(self) -> int:
@@ -205,4 +206,45 @@ def debrief_prompt(scene: Scene, profile: Profile, session: Session) -> tuple[st
     )
     who = "faculty member" if profile.role == "faculty" else "international student"
     user = f"Learner: {who}. Level: {level_name} ({cefr}).\nScene: {scene.title} — {scene.situation}\nMissions:\n{missions}\n\nTranscript:\n{transcript}"
+    return system, [{"role": "user", "content": user}]
+
+
+# ---------------------------------------------------------------- learner-written situations
+
+
+class CustomScene(BaseModel):
+    title: str
+    title_ar: str
+    place: str
+    role: str
+    situation: str
+    missions: list[str]
+    phrases: list[Suggestion]
+    category: str
+    level: int
+    formal_title: str
+
+
+def custom_scene_prompt(profile: Profile, description: str, partner: str = "") -> tuple[str, list[dict]]:
+    who = ("a non-Arabic-speaking faculty member" if profile.role == "faculty" else "an international student")
+    gender = "a woman" if profile.gender == "f" else "a man"
+    system = f"""You design short spoken-Arabic role-play situations for {who} at Imam Mohammad Ibn Saud Islamic University in Riyadh.
+The learner is {gender}; their Arabic level is {LEVELS[profile.level][0]} ({LEVELS[profile.level][1]}); their own language is {profile.native}.
+Turn the learner's description into one realistic, respectful situation they can practise by talking to one Saudi person.
+If the description is unclear, unsafe or inappropriate, make the closest ordinary, respectful university or daily-life situation instead.
+
+Fields (English unless stated):
+- title: 2-5 words, sentence case, like "Ask for a travel allowance".
+- title_ar: the same title in Arabic with full diacritics.
+- place: where it happens, a few words, like "Dean's office" or "Phone call to the landlord".
+- role: who the other person is, starting with "the", "a" or "your", like "the dean's secretary".
+- situation: one or two sentences in the second person ("You ...") setting the scene, from the learner's point of view.
+- missions: exactly 3 short, concrete things the learner must achieve by speaking, in order, each under 10 words.
+- phrases: exactly 4 useful Arabic phrases for this situation, with full diacritics, gender-correct for the learner, at their level; translation in {profile.native}.
+- category: one of offices, teaching, health, people, daily, around.
+- level: 1 (easy), 2 (everyday) or 3 (challenging) for this learner.
+- formal_title: "doctor" if the other person is a physician or holds a doctorate and would be addressed as one, "teacher" for an office or service employee addressed as أستاذ/أستاذة, otherwise "none"."""
+    user = f"Learner's description: {description.strip()}"
+    if partner.strip():
+        user += f"\nThe person they will talk to: {partner.strip()}"
     return system, [{"role": "user", "content": user}]

@@ -10,6 +10,7 @@ The other person always has the same gender as the learner, as in Saudi universi
 from __future__ import annotations
 
 import re
+import zlib
 from dataclasses import dataclass
 
 
@@ -476,3 +477,29 @@ def phrase(text: str, gender: str, scene: Scene) -> str:
     k = "كِ" if fem else "كَ"
     dr = scene.title_prefix[1 if fem else 0].replace("الدُّ", "دُ").replace("الأُ", "أُ") or "صَدِيقِي"
     return text.replace("{k}", k).replace("{dr}", dr)
+
+
+# ---------------------------------------------------------------- learner-written situations
+
+CAST = {"m": [FAHAD, ABDULLAH, SULTAN, KHALID, MAJED, SAAD, TURKI, FAISAL, NASSER],
+        "f": [NOURA, LULWA, AISHA, REEM, HESSA, SARA, MAHA, GHADA, MONA]}
+_PREFIX = {"doctor": DR, "teacher": ("الأُسْتَاذ", "الأُسْتَاذَة"), "none": NONE}
+
+
+def make_scene(scene_id: str, audience: str, *, title: str, title_ar: str, place: str, role: str, situation: str,
+               missions: list[str], phrases: list[tuple[str, str]], category: str, level: int, formal_title: str) -> Scene:
+    """Build a Scene from model output, clamping anything out of range."""
+    missions = tuple(m.strip() for m in missions if m.strip())[:3]
+    if not missions:
+        raise ValueError("a situation needs at least one mission")
+    clean = tuple((a.replace("{", "").replace("}", "").strip(), e.strip()) for a, e in phrases if a.strip())[:4]
+    role = role.strip() or "the person you need to talk to"
+    if not re.match(r"^(the|a|an|your) ", role, re.I):
+        role = "the " + role
+    pick = zlib.crc32(scene_id.encode())
+    return Scene(
+        scene_id, audience, category if category in CATEGORIES else "daily", min(3, max(1, int(level))),
+        title.strip()[:60] or "Your situation", title_ar.strip()[:60], place.strip()[:80], role[:80], situation.strip()[:400],
+        missions, clean, CAST["m"][pick % len(CAST["m"])], CAST["f"][pick % len(CAST["f"])],
+        _PREFIX.get(formal_title.strip().lower(), NONE),
+    )

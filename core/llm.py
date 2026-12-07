@@ -31,7 +31,19 @@ TTS_MAX_CHARS = 190
 
 
 class ServiceError(Exception):
-    """Something the person using the app should read."""
+    """Something the person using the app should read. str(exc) is a short code; `detail` is the provider's message."""
+
+    def __init__(self, code: str, detail: str = ""):
+        super().__init__(code)
+        self.detail = detail
+
+
+def _error_message(r) -> str:
+    try:
+        err = r.json().get("error", {})
+        return str(err.get("message") or err)[:300] if isinstance(err, dict) else str(err)[:300]
+    except Exception:  # noqa: BLE001 - any non-JSON body
+        return (getattr(r, "text", "") or "")[:300]
 
 
 @dataclass
@@ -265,13 +277,15 @@ def speak(chain: list[Provider], text: str, voice: str, timeout: float = 30.0) -
             r = requests.post(
                 f"{groq.base}/audio/speech",
                 headers=groq.headers,
-                json={"model": TTS_MODEL, "input": chunk, "voice": voice, "response_format": "wav"},
+                json={"model": TTS_MODEL, "input": chunk, "voice": voice.lower(), "response_format": "wav"},
                 timeout=timeout,
             )
         except requests.RequestException as exc:
-            raise ServiceError("tts_failed") from exc
-        if r.status_code >= 400 or not r.content.startswith(b"RIFF"):
-            raise ServiceError("tts_failed")
+            raise ServiceError("tts_failed", "Couldn't reach Groq's speech service.") from exc
+        if r.status_code >= 400:
+            raise ServiceError("tts_failed", f"Groq said ({r.status_code}): {_error_message(r)}")
+        if not r.content.startswith(b"RIFF"):
+            raise ServiceError("tts_failed", "Groq's speech service returned something that isn't audio.")
         blobs.append(r.content)
     if not blobs:
         raise ServiceError("tts_failed")

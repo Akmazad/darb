@@ -149,3 +149,38 @@ div[class*="st-key-role_card_"]:hover { border-color: var(--green); }
 .d-kicker { font-size:.72rem; letter-spacing:.12em; text-transform:uppercase; color:var(--saffron); margin:0 0 .3rem; }
 .d-tip { border:1px dashed var(--green); background: var(--green-soft); color:#1f4436; border-radius:4px; padding:.65rem .9rem; font-size:.88rem; line-height:1.5; margin-bottom:.6rem; }
 .d-steps, .d-steps li { margin-left:0 !important; padding-left:0 !important; }
+
+/* ---------- your own situation ---------- */
+div.st-key-create { border:1px solid var(--rule); border-left:3px solid var(--saffron); background: var(--card); border-radius:4px; padding:1.1rem 1.3rem .9rem; }
+.d-create h3 { font-family:'Instrument Serif', serif; font-weight:400; font-size:1.6rem; margin:.1rem 0 .2rem; color:var(--ink); }
+.d-badge.yours { color:#6b4e12; background: var(--saffron-soft); }
+
+/* ---------- accounts ---------- */
+div.st-key-auth { background: var(--card); border:1px solid var(--rule); border-radius:4px; padding:1.3rem 1.4rem 1rem; }
+.d-or { display:flex; align-items:center; gap:.8rem; color:var(--faint); font-size:.75rem; text-transform:uppercase; letter-spacing:.12em; margin:.3rem 0 -.2rem; }
+.d-or::before, .d-or::after { content:""; flex:1; border-top:1px solid var(--rule); }
+.d-acct { display:flex; align-items:baseline; gap:.5rem; font-size:.9rem; }
+.d-acct .ar { font-size:1.3rem; color:var(--green); }
+
+/* ---------- points and journey ---------- */
+.d-award { display:flex; gap:1.4rem; align-items:center; border:1px solid var(--saffron); background: var(--saffron-soft); border-radius:4px; padding:.8rem 1.1rem; margin:.2rem 0 1rem; }
+.d-award .pts { font-family:'Instrument Serif', serif; font-size:2.6rem; line-height:1; color:#6b4e12; display:flex; flex-direction:column; }
+.d-award .pts small { font-family:'IBM Plex Sans', sans-serif; font-size:.68rem; letter-spacing:.12em; text-transform:uppercase; }
+.d-award .why { display:flex; flex-wrap:wrap; gap:.35rem .5rem; font-size:.82rem; color:#4a3b1c; }
+.d-award .why span { border:1px solid #e0c98f; border-radius:999px; padding:.05rem .6rem; background: var(--card); }
+.d-award .why span.new { border-color: var(--green); color: var(--green); font-weight:500; }
+.d-stats { display:grid; grid-template-columns: repeat(5, 1fr); gap:1rem; margin:1.2rem 0 1.8rem; }
+.d-stats .n { font-family:'Instrument Serif', serif; font-size:2.4rem; line-height:1; }
+.d-stats .l { font-size:.72rem; letter-spacing:.1em; text-transform:uppercase; color:var(--muted); margin-top:.25rem; }
+@media (max-width: 860px) { .d-stats { grid-template-columns: repeat(2, 1fr); } }
+.d-badges { display:grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap:.7rem; }
+.d-medal { border:1px dashed var(--rule); border-radius:4px; padding:.7rem .8rem; color:var(--faint); display:flex; flex-direction:column; gap:.15rem; }
+.d-medal .dot { width:22px; height:22px; border-radius:50%; border:1.5px solid var(--rule); margin-bottom:.3rem; }
+.d-medal b { font-weight:500; font-size:.9rem; }
+.d-medal span { font-size:.76rem; }
+.d-medal.on { border-style:solid; border-color: var(--saffron); background: var(--card); color: var(--ink); }
+.d-medal.on .dot { background: var(--saffron); border-color: var(--saffron); box-shadow: inset 0 0 0 3px var(--card); }
+.d-medal.on span { color: var(--muted); }
+.d-hist { width:100%; border-collapse:collapse; font-size:.88rem; }
+.d-hist th { text-align:left; font-weight:500; font-size:.7rem; letter-spacing:.1em; text-transform:uppercase; color:var(--muted); border-bottom:1px solid var(--rule); padding:.4rem .3rem; }
+.d-hist td { border-bottom:1px solid var(--rule); padding:.5rem .3rem; }

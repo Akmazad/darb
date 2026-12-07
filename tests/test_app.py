@@ -26,6 +26,14 @@ def _turn(n: int) -> coach.Turn:
     })
 
 
+@pytest.fixture(autouse=True)
+def fresh_db(monkeypatch, tmp_path):
+    monkeypatch.setenv("DARB_DB", str(tmp_path / "test.db"))
+    st.cache_resource.clear()
+    yield
+    st.cache_resource.clear()
+
+
 @pytest.fixture
 def fake(monkeypatch):
     state = {"n": 0, "fail": None}
@@ -36,6 +44,14 @@ def fake(monkeypatch):
     def chat_json(chain, system, messages, schema, timeout=45.0):
         if state["fail"]:
             raise llm.ServiceError(state["fail"])
+        if schema is coach.CustomScene:
+            return coach.CustomScene.model_validate({
+                "title": "Ask for a travel grant", "title_ar": "مِنْحَةُ سَفَرٍ", "place": "Dean's office",
+                "role": "dean's secretary", "situation": "You want funding to present at a conference.",
+                "missions": ["Say which conference", "Ask what is covered", "Ask how to apply", "extra"],
+                "phrases": [{"arabic": "أُرِيدُ دَعْمًا لِلسَّفَرِ", "translation": "I'd like travel support"}],
+                "category": "offices", "level": 7, "formal_title": "teacher",
+            }), "Groq · fake"
         if schema is coach.Debrief:
             return coach.Debrief.model_validate({
                 "summary": "You handled the desk well.", "task_completion": 100, "accuracy": 72, "vocabulary": 64,
@@ -59,6 +75,8 @@ def ok(at: AppTest) -> None:
 def home(role: str = "student") -> AppTest:
     at = AppTest.from_file(ENTRY, default_timeout=30).run()
     ok(at)
+    at.button(key="guest").click().run()
+    ok(at)
     at.button(key=f"role_{role}").click().run()
     ok(at)
     return at
@@ -70,6 +88,9 @@ def start_keys(at: AppTest) -> set[str]:
 
 def test_welcome_asks_who_is_practising(fake):
     at = AppTest.from_file(ENTRY, default_timeout=30).run()
+    ok(at)
+    assert at.button(key="guest") and not start_keys(at)
+    at.button(key="guest").click().run()
     ok(at)
     assert not start_keys(at)
     assert at.button(key="role_student") and at.button(key="role_faculty")
@@ -106,6 +127,7 @@ def test_no_key_disables_start(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     st.cache_data.clear()
     at = AppTest.from_file(ENTRY, default_timeout=30).run()
+    at.button(key="guest").click().run()
     at.button(key="role_student").click().run()
     ok(at)
     assert at.button(key="start_registrar").disabled
@@ -142,7 +164,8 @@ def test_full_conversation_flow(fake):
     at.button(key="other").click().run()
     ok(at)
     assert at.session_state["view"] == "home"
-    assert at.session_state["progress"]["registrar"] == round((100 + 72 + 64 + 58) / 4)
+    a = at.session_state["attempts"][-1]
+    assert a["scene_id"] == "registrar" and a["overall"] == round((100 + 72 + 64 + 58) / 4) and a["points"] > 0
     assert at.button(key="start_registrar").label == "Practise again"
 
 
@@ -178,3 +201,74 @@ def test_faculty_scene_runs(fake):
     at.chat_input(key="composer").set_value("أنا الدكتور سام وسأدرسكم هذا المقرر").run()
     ok(at)
     assert at.session_state["session"].student_turns == 1
+
+
+def sign_up(at: AppTest, user="amina", pw="secret1", name="Amina") -> None:
+    at.segmented_control(key="auth_mode").set_value("up").run()
+    at.text_input(key="su_name").input(name)
+    at.text_input(key="su_user").input(user)
+    at.text_input(key="su_pw").input(pw)
+    at.button(key="do_signup").click().run()
+    ok(at)
+
+
+def sign_in(at: AppTest, user="amina", pw="secret1") -> None:
+    at.text_input(key="si_user").input(user)
+    at.text_input(key="si_pw").input(pw)
+    at.button(key="do_signin").click().run()
+    ok(at)
+
+
+def test_account_keeps_profile_points_and_situations(fake):
+    at = AppTest.from_file(ENTRY, default_timeout=30).run()
+    sign_up(at)
+    assert at.session_state["user"]["username"] == "amina"
+    at.button(key="role_faculty").click().run()
+    at.segmented_control(key="p_gender").set_value("f").run()
+    ok(at)
+
+    # a situation of my own
+    at.text_input(key="c_desc").input("Ask the dean's office to fund my trip to a conference")
+    at.button(key="build").click().run()
+    ok(at)
+    s = at.session_state["session"]
+    assert s.scene_id.startswith("custom_") and at.session_state["view"] == "scene"
+    sc = at.session_state["custom"][s.scene_id]
+    assert len(sc.missions) == 3 and sc.level == 3 and sc.role == "the dean's secretary"
+
+    for text in ("أريد دعما للسفر", "مؤتمر في دبي", "كيف أقدم؟"):
+        at.chat_input(key="composer").set_value(text).run()
+        ok(at)
+    at.button(key="finish").click().run()
+    ok(at)
+    pts = at.session_state["attempts"][-1]["points"]
+    assert pts >= 30
+    at.button(key="other").click().run()
+    at.button(key="open_journey").click().run()
+    ok(at)
+    assert at.session_state["view"] == "journey"
+
+    at.button(key="sign_out").click().run()
+    ok(at)
+    assert at.session_state["user"] is None
+    sign_in(at, pw="wrong-one")
+    assert at.session_state["user"] is None and at.session_state["auth_error"]
+    sign_in(at)
+    user = at.session_state["user"]
+    assert user and user["username"] == "amina"
+    assert at.session_state["profile"].role == "faculty" and at.session_state["profile"].gender == "f"
+    assert len(at.session_state["attempts"]) == 1 and at.session_state["attempts"][0]["points"] == pts
+    assert s.scene_id in start_keys(at)
+
+
+def test_sign_up_rejects_bad_input(fake):
+    at = AppTest.from_file(ENTRY, default_timeout=30).run()
+    sign_up(at, user="x")
+    assert at.session_state["user"] is None and "3–24" in at.session_state["auth_error"]
+    sign_up(at, user="sam", pw="123")
+    assert at.session_state["user"] is None and "6 characters" in at.session_state["auth_error"]
+    sign_up(at, user="sam")
+    assert at.session_state["user"]["username"] == "sam"
+    at.button(key="sign_out").click().run()
+    sign_up(at, user="sam")
+    assert at.session_state["user"] is None and "taken" in at.session_state["auth_error"]

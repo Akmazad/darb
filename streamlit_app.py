@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
+from datetime import datetime
 from html import escape
 from pathlib import Path
 
@@ -10,8 +12,8 @@ import streamlit as st
 
 st.set_page_config(page_title="Darb · درب", page_icon=":material/signpost:", layout="wide")
 
-from core import coach, llm  # noqa: E402
-from core.scenes import BY_ID, CATEGORIES, phrase, scenes_for  # noqa: E402
+from core import coach, journey, llm, store  # noqa: E402
+from core.scenes import BY_ID, CATEGORIES, Person, Scene, make_scene, phrase, scenes_for  # noqa: E402
 
 ROOT = Path(__file__).parent
 st.html(f"<style>{(ROOT / 'assets' / 'style.css').read_text(encoding='utf-8')}</style>")
@@ -27,12 +29,187 @@ ERRORS = {
     "empty_audio": "That recording was silent. Try again, or type your reply.",
 }
 
+
+def get_scene(scene_id: str):
+    return st.session_state.custom.get(scene_id) or BY_ID[scene_id]
+
+
 for k, v in {
     "view": "home", "profile": coach.Profile(), "session": None, "debrief": None, "error": None,
     "groq_key": "", "gemini_key": "", "audio": None, "last_autoplay": None, "needs_opening": False,
-    "progress": {},
+    "custom": {}, "user": None, "attempts": [],
 }.items():
     st.session_state.setdefault(k, v)
+
+
+# ---------------------------------------------------------------- accounts
+
+
+@st.cache_resource(show_spinner=False)
+def get_store():
+    return store.open_store(llm._secret("SUPABASE_URL"), llm._secret("SUPABASE_KEY"), ROOT / "data" / "darb.db")
+
+
+def sso_configured() -> bool:
+    try:
+        return "auth" in st.secrets
+    except Exception:  # noqa: BLE001 - no secrets file at all
+        return False
+
+
+def sso_user() -> dict | None:
+    try:
+        if sso_configured() and st.user.is_logged_in and st.user.get("email"):
+            return {"email": str(st.user.get("email")).lower(), "name": str(st.user.get("name") or "")}
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def scene_to_json(sc: Scene) -> dict:
+    return asdict(sc)
+
+
+def scene_from_json(d: dict) -> Scene:
+    d = dict(d, male=Person(**d["male"]), female=Person(**d["female"]))
+    for f in ("missions", "title_prefix"):
+        d[f] = tuple(d[f])
+    d["phrases"] = tuple(tuple(p) for p in d["phrases"])
+    return Scene(**d)
+
+
+def guest() -> bool:
+    user = st.session_state.user
+    return not user or user.get("guest", False)
+
+
+def enter(username: str, display: str, row: dict | None = None, is_guest: bool = False, sso: bool = False) -> None:
+    """Start a signed-in (or guest) session, restoring the saved profile, situations and history."""
+    st.session_state.user = {"username": username, "display": display, "guest": is_guest, "sso": sso}
+    profile, custom, attempts = coach.Profile(name=display.split(" ")[0] if display else ""), {}, []
+    if row:
+        try:
+            saved = json.loads(row.get("profile") or "{}")
+            profile = coach.Profile(**{k: v for k, v in saved.items() if k in coach.Profile.__dataclass_fields__}) if saved else profile
+            custom = {k: scene_from_json(v) for k, v in json.loads(row.get("custom") or "{}").items()}
+            attempts = get_store().attempts(username)
+        except (ValueError, TypeError, KeyError, store.StoreError):
+            st.session_state.account_note = "Some of your saved progress couldn't be loaded."
+    if profile.native not in coach.NATIVE_LANGUAGES:
+        profile.native = "English"
+    st.session_state.update(profile=profile, custom=custom, attempts=attempts, view="home", session=None, debrief=None,
+                            saved_profile=None)
+    for k in ("p_name", "p_native", "p_level", "p_gender", "cat", "q"):
+        st.session_state.pop(k, None)
+
+
+def save_user(**fields) -> None:
+    if guest():
+        return
+    try:
+        get_store().update_user(st.session_state.user["username"], **{k: store.dumps(v) for k, v in fields.items()})
+    except store.StoreError:
+        st.toast("Couldn't save to your account just now. It will try again next time.", icon=":material/cloud_off:")
+
+
+def save_profile() -> None:
+    save_user(profile=asdict(st.session_state.profile))
+
+
+def save_custom() -> None:
+    save_user(custom={k: scene_to_json(v) for k, v in st.session_state.custom.items()})
+
+
+def do_sign_in() -> None:
+    username = st.session_state.get("si_user", "").strip().lower()
+    password = st.session_state.get("si_pw", "")
+    try:
+        row = get_store().get_user(username) if username else None
+    except store.StoreError:
+        st.session_state.auth_error = "The account service isn't reachable right now. Try again, or continue as a guest."
+        return
+    if not row or not store.check_password(password, row.get("salt") or "", row.get("pw_hash") or ""):
+        st.session_state.auth_error = "That username and password don't match."
+        return
+    st.session_state.auth_error = None
+    enter(username, row.get("display") or username, row)
+
+
+def do_sign_up() -> None:
+    username = st.session_state.get("su_user", "").strip().lower()
+    display = st.session_state.get("su_name", "").strip()[:40]
+    password = st.session_state.get("su_pw", "")
+    if not store.USERNAME.match(username):
+        st.session_state.auth_error = "Usernames are 3–24 characters: letters, numbers, dots, dashes or underscores."
+        return
+    if len(password) < 6:
+        st.session_state.auth_error = "Use a password of at least 6 characters."
+        return
+    salt, digest = store.hash_password(password)
+    try:
+        get_store().create_user(username, display or username, salt, digest)
+    except store.StoreError as exc:
+        st.session_state.auth_error = ("That username is taken. Pick another." if str(exc) == "taken"
+                                       else "The account service isn't reachable right now. Try again, or continue as a guest.")
+        return
+    st.session_state.auth_error = None
+    enter(username, display or username, {"profile": "{}", "custom": "{}"})
+
+
+def do_guest() -> None:
+    enter("guest", "", is_guest=True)
+
+
+def sign_out() -> None:
+    sso = (st.session_state.user or {}).get("sso")
+    for k in ("user", "profile", "custom", "attempts", "session", "debrief", "audio", "error"):
+        st.session_state.pop(k, None)
+    st.session_state.view = "home"
+    if sso:
+        st.logout()
+
+
+def sso_enter(info: dict) -> None:
+    username = "g:" + info["email"]
+    try:
+        db = get_store()
+        row = db.get_user(username)
+        if not row:
+            db.create_user(username, info["name"] or info["email"].split("@")[0], "", "")
+            row = {"profile": "{}", "custom": "{}"}
+    except store.StoreError:
+        row = None
+        st.session_state.account_note = "Signed in, but your saved progress couldn't be reached. Practice still works."
+    enter(username, (row or {}).get("display") or info["name"] or info["email"], row, sso=True)
+
+
+def record_attempt(scene: Scene, session: coach.Session, rep: coach.Debrief) -> dict:
+    """Save this finished conversation once and work out the points and any new badges."""
+    if session.award is not None:
+        return session.award
+    previous = list(st.session_state.attempts)
+    attempt = {
+        "scene_id": scene.id, "title": scene.title, "category": scene.category,
+        "custom": int(scene.id in st.session_state.custom), "missions_done": len(session.done),
+        "missions_total": len(scene.missions), "spoken": sum(1 for ln in session.lines if ln.speaker == "you" and ln.spoken),
+        "turns": session.student_turns, "words": len(session.words), "created": store.now_iso(),
+        "overall": round(sum(max(0, min(100, int(v))) for v in
+                             (rep.task_completion, rep.accuracy, rep.vocabulary, rep.fluency)) / 4),
+    }
+    attempt["points"], parts = journey.points_for(attempt, previous)
+    before = {b.id for b in journey.badges(previous) if b.earned}
+    st.session_state.attempts = previous + [attempt]
+    new_badges = [b.name for b in journey.badges(st.session_state.attempts) if b.earned and b.id not in before]
+    before_rank, _ = journey.rank(journey.total_points(previous))
+    after_rank, _ = journey.rank(journey.total_points(st.session_state.attempts))
+    if not guest():
+        try:
+            get_store().add_attempt(st.session_state.user["username"], attempt)
+        except store.StoreError:
+            st.toast("Couldn't save this review to your account.", icon=":material/cloud_off:")
+    session.award = {"points": attempt["points"], "parts": parts, "badges": new_badges,
+                     "rank_up": after_rank[1] if after_rank != before_rank else ""}
+    return session.award
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -68,16 +245,17 @@ def go_home() -> None:
 def make_audio(session: coach.Session, scene) -> None:
     idx = len(session.lines) - 1
     voice = scene.person(st.session_state.profile.gender).voice
+    why = ""
     try:
         wav = llm.speak(chain(), session.lines[idx].arabic, voice)
-    except llm.ServiceError:
-        wav = None
-    st.session_state.audio = {"idx": idx, "wav": wav}
+    except llm.ServiceError as exc:
+        wav, why = None, exc.detail or "The Saudi voice isn't available with this key."
+    st.session_state.audio = {"idx": idx, "wav": wav, "why": why}
 
 
 def take_turn(student_text: str | None, spoken: bool = False) -> None:
     session: coach.Session = st.session_state.session
-    scene = BY_ID[session.scene_id]
+    scene = get_scene(session.scene_id)
     profile: coach.Profile = st.session_state.profile
     if student_text is None:
         session.history.append({"role": "user", "content": coach.OPENING_CUE})
@@ -107,11 +285,35 @@ def choose_role(role: str) -> None:
     st.session_state.view = "home"
     st.session_state.pop("cat", None)
     st.session_state.pop("q", None)
+    if role:
+        save_profile()
+
+
+def account_menu() -> None:
+    user = st.session_state.user
+    if not user:
+        return
+    pts = journey.total_points(st.session_state.attempts)
+    label = f"{user['display'] or 'Guest'} · {pts} pts"
+    with st.popover(label, icon=":material/person:", width="stretch"):
+        (_, name, name_ar), nxt = journey.rank(pts)
+        html(f'<div class="d-acct"><span class="ar">{name_ar}</span><b>{name}</b> · {pts} points</div>')
+        if nxt:
+            st.progress(min(1.0, pts / nxt[0]), text=f"{nxt[0] - pts} points to {nxt[1]}")
+        st.button("My journey", key="open_journey", icon=":material/military_tech:", width="stretch",
+                  on_click=lambda: st.session_state.update(view="journey"))
+        if user.get("guest"):
+            st.caption("You're practising as a guest. Points last until you close this tab.")
+            st.button("Sign in to keep progress", key="guest_signin", icon=":material/login:", width="stretch", on_click=sign_out)
+        else:
+            st.button("Sign out", key="sign_out", icon=":material/logout:", width="stretch", on_click=sign_out)
 
 
 def top_bar() -> None:
     role = st.session_state.profile.role
-    left, mid, right = st.columns([3, 1.1, 1], vertical_alignment="bottom")
+    left, mid, acct, right = st.columns([2.4, 1, 1.25, 1], vertical_alignment="bottom")
+    with acct:
+        account_menu()
     if role:
         mid.button("Faculty · switch" if role == "faculty" else "Student · switch", key="switch_role",
                    icon=":material/swap_horiz:", type="tertiary",
@@ -171,6 +373,41 @@ HERO = {
 }
 
 
+def signin_view() -> None:
+    top_bar()
+    html("""<section class="d-hero">
+      <div><h1>Arabic for the conversations that <em>matter</em> at university.</h1></div>
+      <div><p>Real situations for international students and faculty, a Saudi voice on the other side, and gentle
+      corrections in your own language. Sign in to earn points, collect badges and keep your streak going.</p>
+      <div class="ar-line">خُطْوَةً خُطْوَةً، تُصْبِحُ العَرَبِيَّةُ لُغَةَ يَوْمِكَ</div></div>
+    </section>""")
+    _, mid, _ = st.columns([1, 1.5, 1])
+    with mid, st.container(key="auth"):
+        mode = st.segmented_control("Account", ["in", "up"], default="in", required=True, key="auth_mode",
+                                    format_func={"in": "Sign in", "up": "Create account"}.__getitem__,
+                                    label_visibility="collapsed", width="stretch")
+        if mode == "in":
+            with st.form("f_signin", border=False):
+                st.text_input("Username", key="si_user", autocomplete="username")
+                st.text_input("Password", type="password", key="si_pw", autocomplete="current-password")
+                st.form_submit_button("Sign in", key="do_signin", type="primary", width="stretch", on_click=do_sign_in)
+        else:
+            with st.form("f_signup", border=False):
+                st.text_input("Your name", key="su_name", max_chars=40, placeholder="How we greet you")
+                st.text_input("Choose a username", key="su_user", max_chars=24, help="3–24 letters, numbers, dots, dashes or underscores")
+                st.text_input("Choose a password", type="password", key="su_pw", help="At least 6 characters",
+                              autocomplete="new-password")
+                st.form_submit_button("Create account", key="do_signup", type="primary", width="stretch", on_click=do_sign_up)
+        if st.session_state.get("auth_error"):
+            st.warning(st.session_state.auth_error, icon=":material/info:")
+        if sso_configured():
+            st.button("Continue with Google", key="sso", icon=":material/account_circle:", width="stretch", on_click=st.login)
+        html('<div class="d-or"><span>or</span></div>')
+        st.button("Try it as a guest", key="guest", icon=":material/arrow_forward:", type="tertiary", width="stretch",
+                  on_click=do_guest, help="Nothing is saved after you close the tab.")
+    footer()
+
+
 def welcome() -> None:
     top_bar()
     html("""<section class="d-hero single">
@@ -197,19 +434,80 @@ def welcome() -> None:
     footer()
 
 
+EXAMPLES = {
+    "student": ["Ask my neighbour in the dorm to keep the noise down at night",
+                "Return a phone charger that stopped working to the shop",
+                "Ask the imam of the campus mosque about the Friday sermon times"],
+    "faculty": ["Ask the dean's office to fund my trip to a conference",
+                "Tell a student their project is late and agree what happens next",
+                "Ask my child's school about extra Arabic support"],
+}
+
+
+def use_example() -> None:
+    if st.session_state.get("c_ex"):
+        st.session_state.c_desc = st.session_state.c_ex
+
+
+def build_custom(profile: coach.Profile) -> None:
+    desc = st.session_state.get("c_desc", "").strip()
+    if len(desc) < 8:
+        st.session_state.create_error = "Describe the situation in a few words first, e.g. who you need to see and why."
+        return
+    system, msgs = coach.custom_scene_prompt(profile, desc, st.session_state.get("c_who", ""))
+    with st.spinner("Setting the scene…"):
+        try:
+            data, _ = llm.chat_json(chain(), system, msgs, coach.CustomScene)
+            sid = f"custom_{datetime.now():%Y%m%d%H%M%S}"
+            scene = make_scene(sid, profile.role or "student", title=data.title, title_ar=data.title_ar, place=data.place,
+                               role=data.role, situation=data.situation, missions=data.missions,
+                               phrases=[(p.arabic, p.translation) for p in data.phrases], category=data.category,
+                               level=data.level, formal_title=data.formal_title)
+        except llm.ServiceError as exc:
+            st.session_state.create_error = ERRORS.get(str(exc), ERRORS["bad_response"])
+            return
+        except (ValueError, TypeError):
+            st.session_state.create_error = ERRORS["bad_response"]
+            return
+    st.session_state.custom[sid] = scene
+    save_custom()
+    st.session_state.create_error = None
+    st.session_state.pop("c_desc", None)
+    start_scene(sid)
+    st.rerun()
+
+
+def create_panel(profile: coach.Profile) -> None:
+    with st.container(key="create"):
+        html("""<div class="d-create"><p class="d-label">Your own situation</p>
+                <h3>Can’t find your situation? Describe it and practise it.</h3></div>""")
+        c1, c2, c3 = st.columns([2.2, 1, 0.9], gap="small", vertical_alignment="bottom")
+        c1.text_input("What happens?", key="c_desc", max_chars=400,
+                      placeholder="e.g. " + EXAMPLES[profile.role or "student"][0])
+        c2.text_input("Who will you talk to? (optional)", key="c_who", max_chars=80, placeholder="e.g. the dean's secretary")
+        if c3.button("Build it and start", key="build", type="primary", icon=":material/play_arrow:", width="stretch",
+                     disabled=not chain()):
+            build_custom(profile)
+        st.pills("Ideas", EXAMPLES[profile.role or "student"], key="c_ex", on_change=use_example)
+        if st.session_state.get("create_error"):
+            st.warning(st.session_state.create_error, icon=":material/info:")
+
+
 def scene_card(sc, profile: coach.Profile) -> None:
     person = sc.person(profile.gender)
     title = sc.title_prefix[1 if profile.gender == "f" else 0]
     missions = "".join(f"<li>{escape(m)}</li>" for m in sc.missions)
     cat_name = CATEGORIES[sc.category][0]
     dots = "".join(f'<i class="{"on" if i <= sc.level else ""}"></i>' for i in (1, 2, 3))
-    best = st.session_state.progress.get(sc.id)
+    best = journey.best_scores(st.session_state.attempts).get(sc.id)
     badge = f'<span class="d-badge">Practised · {best}</span>' if best is not None else ""
+    if sc.id in st.session_state.custom:
+        badge = '<span class="d-badge yours">Yours</span>' + badge
     with st.container(key=f"card_{sc.id}"):
         html(f"""<div class="d-card">
             <div class="d-card-meta"><span>{escape(cat_name)}</span><span class="d-level" title="{LEVEL_TAGS[sc.level]}">{dots}
             {LEVEL_TAGS[sc.level]}</span></div>
-            <div class="ar title-ar">{sc.title_ar}</div>
+            <div class="ar title-ar">{escape(sc.title_ar)}</div>
             <h3>{escape(sc.title)} {badge}</h3><p class="place">{escape(sc.place)}</p>
             <ol>{missions}</ol>
             <p class="with">With <b>{escape(person.name_en)}</b>
@@ -251,13 +549,21 @@ def home() -> None:
             help="Arabic verbs and pronouns change with gender. You'll talk with someone of the same gender, as in Saudi university offices and sections.",
         )
 
+    if asdict(profile) != st.session_state.get("saved_profile"):
+        st.session_state.saved_profile = asdict(profile)
+        save_profile()
+
     if not chain():
         st.info("This copy of Darb has no model key yet. Paste a free Groq key under **Model & keys** (top right) "
                 "and you're ready. It takes about a minute at console.groq.com/keys.", icon=":material/key:")
 
-    scenes = scenes_for(profile.role)
     st.space("medium")
-    done = sum(1 for sc in scenes if sc.id in st.session_state.progress)
+    create_panel(profile)
+
+    scenes = [sc for sc in st.session_state.custom.values() if sc.for_role(profile.role)] + scenes_for(profile.role)
+    st.space("medium")
+    best = journey.best_scores(st.session_state.attempts)
+    done = sum(1 for sc in scenes if sc.id in best)
     f1, f2 = st.columns([3, 1.2], vertical_alignment="bottom")
     f1.html(f'<div class="d-list-head"><p class="d-label">Choose a situation</p>'
             f'<span class="d-progress">{done} of {len(scenes)} practised</span></div>')
@@ -316,20 +622,51 @@ def render_lines(session: coach.Session, scene, show_tr: bool, show_tl: bool, ha
     return "".join(out)
 
 
-def browser_voice(text: str) -> None:
-    payload = escape(json.dumps(text), quote=True)
-    st.html(
-        f"""<button onclick='(function(){{var u=new SpeechSynthesisUtterance({payload});u.lang="ar-SA";u.rate=0.85;
-        speechSynthesis.cancel();speechSynthesis.speak(u);}})()'
-        style="font:inherit;font-size:.85rem;border:1px solid #D9CFBC;background:#FBF8F2;border-radius:999px;padding:.25rem .9rem;cursor:pointer">
-        ▶ Listen</button>""",
-        unsafe_allow_javascript=True,
-    )
+BROWSER_VOICE = """<!doctype html><html><head><meta charset="utf-8"><style>
+body{margin:0;font:14px 'IBM Plex Sans',system-ui,sans-serif;color:#1F1A14;background:transparent;display:flex;align-items:center;gap:.7rem}
+button{font:inherit;border:1px solid #D9CFBC;background:#FBF8F2;color:#1F1A14;border-radius:999px;padding:.3rem 1rem;cursor:pointer}
+button:hover{border-color:#0E5A47} #s{color:#74695B;font-size:12.5px}</style></head><body>
+<button id="b" type="button">&#9654; Listen</button><span id="s"></span>
+<script>
+const text = __TEXT__;
+const b = document.getElementById("b"), s = document.getElementById("s");
+const synth = window.speechSynthesis;
+function arabicVoice() {
+  const vs = synth ? synth.getVoices() : [];
+  return vs.find(v => /^ar[-_]SA/i.test(v.lang)) || vs.find(v => /^ar/i.test(v.lang));
+}
+function refresh() {
+  if (!synth) { s.textContent = "This browser can't read text aloud."; b.disabled = true; return; }
+  s.textContent = arabicVoice() ? "" : "No Arabic voice found in this browser yet. Edge and Chrome on Android usually have one.";
+}
+if (synth) { synth.onvoiceschanged = refresh; }
+refresh();
+b.addEventListener("click", () => {
+  if (!synth) return;
+  synth.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  const v = arabicVoice();
+  if (v) u.voice = v;
+  u.lang = v ? v.lang : "ar-SA";
+  u.rate = 0.85;
+  u.onstart = () => { b.textContent = "\u25A0 Playing"; };
+  u.onend = u.onerror = () => { b.innerHTML = "&#9654; Listen"; };
+  synth.speak(u);
+});
+</script></body></html>"""
+
+
+def browser_voice(text: str, why: str = "") -> None:
+    # The reply is model output: it only ever enters the page as a JSON string literal, with "<" escaped.
+    literal = json.dumps(text, ensure_ascii=True).replace("<", "\u003c")
+    st.iframe(BROWSER_VOICE.replace("__TEXT__", literal), height=44)
+    if why:
+        st.caption(f"Using your browser's voice. The Saudi voice didn't load: {why}")
 
 
 def scene_view() -> None:
     session: coach.Session = st.session_state.session
-    scene = BY_ID[session.scene_id]
+    scene = get_scene(session.scene_id)
     profile: coach.Profile = st.session_state.profile
     person = scene.person(profile.gender)
 
@@ -342,7 +679,7 @@ def scene_view() -> None:
     st.button("All situations", icon=":material/arrow_back:", on_click=go_home, type="tertiary", key="back")
     html(f"""<div class="d-scene-head"><div><p class="d-kicker">{escape(CATEGORIES[scene.category][0])} · {escape(scene.place)}</p>
              <h2>{escape(scene.title)}</h2>
-             <div class="sub">{escape(scene.situation)}</div></div><div class="ar">{scene.title_ar}</div></div>""")
+             <div class="sub">{escape(scene.situation)}</div></div><div class="ar">{escape(scene.title_ar)}</div></div>""")
 
     left, right = st.columns([2.15, 1], gap="large")
     with right:
@@ -389,7 +726,7 @@ def scene_view() -> None:
                          alt=f"{person.name_en} speaking")
                 st.session_state.last_autoplay = (session.scene_id, audio["idx"])
             else:
-                browser_voice(session.lines[-1].arabic)
+                browser_voice(session.lines[-1].arabic, audio.get("why", ""))
         show_error()
 
         picked = None
@@ -442,16 +779,16 @@ def phrasebook_html(scene, profile: coach.Profile, rep: coach.Debrief, words: di
 h1{{font-weight:500}} td{{padding:10px 8px;border-bottom:1px solid #D9CFBC;vertical-align:top}}
 .ar{{font-family:Amiri,serif;font-size:1.4rem;direction:rtl;text-align:right;width:55%}} table{{border-collapse:collapse;width:100%}}
 p{{color:#74695B}}</style></head><body>
-<h1>{escape(scene.title)} <span class="ar" style="font-size:1.3rem">{scene.title_ar}</span></h1>
+<h1>{escape(scene.title)} <span class="ar" style="font-size:1.3rem">{escape(scene.title_ar)}</span></h1>
 <p>Phrasebook for {escape(profile.name or "you")} · from your Darb session</p><table>{rows}</table></body></html>"""
 
 
 def debrief_view() -> None:
     session: coach.Session = st.session_state.session
-    scene = BY_ID[session.scene_id]
+    scene = get_scene(session.scene_id)
     profile: coach.Profile = st.session_state.profile
-    top_bar()
     if st.session_state.debrief is None:
+        top_bar()
         system, msgs = coach.debrief_prompt(scene, profile, session)
         with st.spinner("Putting your review together…"):
             try:
@@ -462,12 +799,19 @@ def debrief_view() -> None:
                     st.button("Try again", icon=":material/refresh:", key="retry_debrief")
                     st.button("Back to the conversation", key="back_conv", on_click=lambda: st.session_state.update(view="scene"))
                 return
+        st.rerun()  # draw the page once more, with the points from this review in the top bar
     rep: coach.Debrief = st.session_state.debrief
-    overall = round(sum(max(0, min(100, int(v))) for v in (rep.task_completion, rep.accuracy, rep.vocabulary, rep.fluency)) / 4)
-    st.session_state.progress[scene.id] = max(overall, st.session_state.progress.get(scene.id, 0))
+    award = record_attempt(scene, session, rep)  # before the top bar, so its points total is up to date
+    top_bar()
     html(f"""<div class="d-scene-head"><div><h2>How it went</h2>
              <div class="sub">{escape(scene.title)} · {len(session.done)} of {len(scene.missions)} missions ·
-             {session.student_turns} things said</div></div><div class="ar">{scene.title_ar}</div></div>""")
+             {session.student_turns} things said</div></div><div class="ar">{escape(scene.title_ar)}</div></div>""")
+    parts = "".join(f"<span>{escape(n)} <b>+{v}</b></span>" for n, v in award["parts"])
+    extra = "".join(f'<span class="new">New badge · {escape(b)}</span>' for b in award["badges"])
+    if award["rank_up"]:
+        extra += f'<span class="new">New rank · {escape(award["rank_up"])}</span>'
+    html(f'<div class="d-award"><div class="pts">+{award["points"]}<small>points</small></div>'
+         f'<div class="why">{parts}{extra}</div></div>')
     html(f'<p class="d-summary" dir="auto">{escape(rep.summary)}</p>')
 
     def clamp(v: int) -> int:
@@ -502,9 +846,61 @@ def debrief_view() -> None:
     footer(session.engine)
 
 
+# ---------------------------------------------------------------- journey
+
+
+def journey_view() -> None:
+    top_bar()
+    st.button("All situations", icon=":material/arrow_back:", on_click=go_home, type="tertiary", key="back_journey")
+    attempts = st.session_state.attempts
+    pts = journey.total_points(attempts)
+    (_, name, name_ar), nxt = journey.rank(pts)
+    user = st.session_state.user or {}
+    html(f"""<div class="d-scene-head"><div><p class="d-kicker">Your journey</p><h2>{escape(name)}</h2>
+             <div class="sub">{escape(user.get('display') or 'Guest')} · {pts} points
+             {'· ' + str(nxt[0] - pts) + ' to ' + escape(nxt[1]) if nxt else '· top rank'}</div></div>
+             <div class="ar">{name_ar}</div></div>""")
+    if nxt:
+        st.progress(min(1.0, pts / nxt[0]))
+    best = journey.best_scores(attempts)
+    words = sum(int(a.get("words") or 0) for a in attempts)
+    stats = [("Points", pts), ("Day streak", journey.streak(attempts)), ("Situations", len(best)),
+             ("Conversations", len(attempts)), ("Words picked up", words)]
+    html('<div class="d-stats">' + "".join(f'<div><div class="n">{v}</div><div class="l">{n}</div></div>' for n, v in stats) + "</div>")
+
+    badges = journey.badges(attempts)
+    got = sum(b.earned for b in badges)
+    html(f'<p class="d-label">Badges · {got} of {len(badges)}</p><div class="d-badges">' + "".join(
+        f'<div class="d-medal {"on" if b.earned else ""}"><div class="dot"></div><b>{escape(b.name)}</b><span>{escape(b.how)}</span></div>'
+        for b in badges) + "</div>")
+
+    st.space("medium")
+    html('<p class="d-label">History</p>')
+    if not attempts:
+        html('<div class="d-empty">Finish a situation and it will show up here, with your points.</div>')
+    else:
+        rows = "".join(
+            f"<tr><td>{journey.day_of(a['created']):%d %b}</td><td>{escape(a['title'])}</td>"
+            f"<td>{a['missions_done']}/{a['missions_total']}</td><td>{a['overall']}</td><td>+{a['points']}</td></tr>"
+            for a in reversed(attempts[-30:]))
+        html(f'<table class="d-hist"><thead><tr><th>Day</th><th>Situation</th><th>Missions</th><th>Score</th>'
+             f'<th>Points</th></tr></thead><tbody>{rows}</tbody></table>')
+    if guest():
+        st.info("You're a guest, so this disappears when you close the tab. Create an account to keep it.",
+                icon=":material/info:")
+    footer()
+
+
 # ---------------------------------------------------------------- router
 
+if st.session_state.user is None and (info := sso_user()):
+    sso_enter(info)
+if note := st.session_state.pop("account_note", None):
+    st.toast(note, icon=":material/info:")
+
 view = st.session_state.view
-if view != "home" and st.session_state.session is None:
+if st.session_state.user is None:
+    view = "signin"
+elif view in ("scene", "debrief") and st.session_state.session is None:
     view = st.session_state.view = "home"
-{"home": home, "scene": scene_view, "debrief": debrief_view}[view]()
+{"signin": signin_view, "home": home, "scene": scene_view, "debrief": debrief_view, "journey": journey_view}[view]()

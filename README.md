@@ -15,6 +15,30 @@ conversation at the registrar's desk, the HR office or the hospital. Darb closes
 You can filter situations by category (offices and paperwork, class and study, health, people, daily life, getting
 around) or search for one, and each is marked easy, everyday or challenging.
 
+**Can't find your situation?** Describe it in a sentence ("ask the dean's office to fund my trip to a conference") and Darb
+builds it on the spot, with a setting, a Saudi counterpart, three missions and helpful phrases. Then you practise it like any
+other. Your own situations are saved to your account.
+
+## Accounts and your learning journey
+
+Sign in with a username and password, with Google if you set it up (below), or try Darb as a guest. Signed-in learners
+keep their profile, their own situations and their full history. Every finished conversation earns points:
+
+| For | Points |
+|---|---|
+| Each mission done | 10 |
+| Every mission in the situation | +10 |
+| Review score | score ÷ 5 (up to 20) |
+| A situation you haven't done before | +15 |
+| Speaking with the microphone | 2 per line, up to 10 |
+| Your own situation | +5 |
+| First practice of the day | +5 |
+
+Points lead through six ranks: Newcomer (مُسْتَجِدّ), Explorer (مُسْتَكْشِف), Speaker (مُتَحَدِّث), Conversationalist (مُحَاوِر),
+Fluent (طَلِق) and Ambassador (سَفِير). There are 16 badges, including Mission complete, High marks, Spoke up,
+Three days running, A week of Arabic, Scene writer, and one for each category. **My journey** shows points, rank,
+day streak, badges and history. Passwords are stored only as salted PBKDF2 hashes.
+
 While you talk:
 
 - **Missions tick off live.** Each scene has three concrete goals, so you always know what "done" looks like.
@@ -52,8 +76,9 @@ streamlit run streamlit_app.py
 Get a free key at <https://console.groq.com/keys>. Either paste it in the app under **Model & keys**, or put it in
 `.streamlit/secrets.toml`. Use `.streamlit/secrets.toml.example` as the template.
 
-> The first time you use the Saudi voice model, Groq may ask you to accept its terms in the console. Until you do,
-> Darb uses the browser voice.
+> If the Saudi voice model isn't available with your key (Groq may ask you to accept its terms in the console first),
+> Darb shows the reason under the reply and offers your browser's Arabic voice instead. Microsoft Edge has good Arabic
+> voices built in. Some desktop browsers have none.
 
 ## Put it online (Streamlit Community Cloud, free)
 
@@ -66,13 +91,58 @@ Get a free key at <https://console.groq.com/keys>. Either paste it in the app un
    ```
 4. Deploy. Visitors can start straight away without a key of their own.
 
+### Keep accounts across restarts (free Supabase database)
+
+Without a database setting, Darb saves accounts to a local SQLite file (`data/darb.db`). That works on your own
+machine, but on Streamlit Community Cloud the file is wiped whenever the app restarts. For a deployment that keeps
+everyone's progress:
+
+1. Create a free project at <https://supabase.com>. In **SQL Editor**, run:
+   ```sql
+   create table users (
+     username text primary key, display text, salt text, pw_hash text, created text,
+     profile text default '{}', custom text default '{}');
+   create table attempts (
+     id bigint generated always as identity primary key, username text references users(username),
+     scene_id text, title text, category text, custom int, missions_done int, missions_total int,
+     overall int, points int, spoken int, turns int, words int, created text);
+   create index attempts_user on attempts(username);
+   alter table users enable row level security;
+   alter table attempts enable row level security;
+   ```
+   Row level security with no policies blocks public access. Darb connects with the service-role key, which bypasses
+   it and stays on the server.
+2. Add to your Streamlit secrets:
+   ```toml
+   SUPABASE_URL = "https://<project>.supabase.co"
+   SUPABASE_KEY = "<service_role key from Project Settings → API>"
+   ```
+
+### Optional: "Continue with Google"
+
+Darb uses Streamlit's built-in sign-in. Create an OAuth client in the Google Cloud console with the redirect URI
+`https://<your-app>.streamlit.app/oauth2callback`. Then add to your secrets:
+
+```toml
+[auth]
+redirect_uri = "https://<your-app>.streamlit.app/oauth2callback"
+cookie_secret = "<a long random string>"
+client_id = "<from Google>"
+client_secret = "<from Google>"
+server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
+```
+
+The Google button appears only once this is set.
+
 ## Project layout
 
 ```
 streamlit_app.py      the views: who's practising, choose a situation, talk, review
 core/llm.py           provider chain, structured output, speech in and out
 core/coach.py         prompts, schemas, conversation state
-core/scenes.py        the situations, for students, faculty or both
+core/scenes.py        the situations, for students, faculty or both, and the builder for your own
+core/journey.py       points, ranks, badges and streaks
+core/store.py         accounts and history: SQLite or Supabase
 assets/style.css      the visual design
 tests/                unit and end-to-end tests (no network needed)
 ```
@@ -86,7 +156,8 @@ pytest
 
 The UI tests run the whole app with a fake model: choosing student or faculty, filtering and searching situations,
 starting a scene, talking by text and by suggestion, finishing and reviewing, retrying after an error, and changing the
-display options.
+display options. They also cover creating an account, signing out and back in with your progress restored, and
+building your own situation. Unit tests cover points, badges, streaks, both storage back ends and the speech fallback.
 
 ## Adding a situation
 
