@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import time
 import wave
 from dataclasses import dataclass, field
 from typing import TypeVar
@@ -23,7 +24,9 @@ GROQ_BASE = "https://api.groq.com/openai/v1"
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
 
 # Tried in order; whatever the account actually exposes wins.
-GROQ_CHAT_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+# gpt-oss-20b was dropped: its Arabic was too poor to teach from (garbled words, wrong vocabulary).
+GROQ_CHAT_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+MAX_WAIT = 30.0  # seconds worth waiting for the best model when the free tier says "try again in N s"
 GEMINI_CHAT_HINTS = ["flash"]  # picks the newest non-lite "flash" model the key can see
 STT_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo"]
 TTS_MODEL = "canopylabs/orpheus-arabic-saudi"
@@ -45,6 +48,16 @@ def _error_message(r) -> str:
         return str(err.get("message") or err)[:300] if isinstance(err, dict) else str(err)[:300]
     except Exception:  # noqa: BLE001 - any non-JSON body
         return (getattr(r, "text", "") or "")[:300]
+
+
+def _retry_after(r) -> str:
+    """Seconds the provider asks us to wait, as text ("" if it didn't say)."""
+    value = (getattr(r, "headers", None) or {}).get("retry-after", "")
+    try:
+        return str(float(value))
+    except (TypeError, ValueError):
+        found = re.search(r"try again in ([\d.]+)s", getattr(r, "text", "") or "")
+        return found.group(1) if found else ""
 
 
 @dataclass
@@ -122,7 +135,11 @@ def _strict_schema(model: type[BaseModel]) -> dict:
         if isinstance(node, dict):
             if "$ref" in node:
                 return fix(dict(defs[node["$ref"].split("/")[-1]]))
-            node = {k: fix(v) for k, v in node.items() if k not in ("title", "default")}
+            # Drop the "title"/"default" keywords, but never a field that happens to be called "title".
+            props = {k: fix(v) for k, v in node.get("properties", {}).items()}
+            node = {k: fix(v) for k, v in node.items() if k not in ("title", "default", "properties")}
+            if props:
+                node["properties"] = props
             if node.get("type") == "object":
                 node["additionalProperties"] = False
                 node["required"] = list(node.get("properties", {}))
@@ -144,7 +161,8 @@ def _extract_json(text: str) -> str:
 
 
 def _post_chat(p: Provider, model: str, messages: list[dict], schema: type[BaseModel], strict: bool, timeout: float) -> str:
-    body: dict = {"model": model, "messages": messages, "temperature": 0.6, "max_tokens": 4000}
+    # The free tier counts requested tokens against a per-minute budget, so ask only for what a turn needs.
+    body: dict = {"model": model, "messages": messages, "temperature": 0.6, "max_tokens": 2500}
     if strict:
         body["response_format"] = {
             "type": "json_schema",
@@ -156,7 +174,7 @@ def _post_chat(p: Provider, model: str, messages: list[dict], schema: type[BaseM
         body["reasoning_effort"] = "low"
     r = requests.post(f"{p.base}/chat/completions", headers=p.headers, json=body, timeout=timeout)
     if r.status_code == 429:
-        raise ServiceError("rate_limited")
+        raise ServiceError("rate_limited", _retry_after(r))
     if r.status_code in (401, 403):
         raise ServiceError("bad_key")
     if r.status_code >= 400:
@@ -182,7 +200,10 @@ def chat_json(chain: list[Provider], system: str, messages: list[dict], schema: 
     for p in chain:
         give_up_provider = False
         for model in p.models:
-            for strict in (True, False):  # strict schema first, then JSON mode + schema in prompt
+            waited = False
+            strict_modes = [True, False]
+            while strict_modes:
+                strict = strict_modes[0]  # strict schema first, then JSON mode + schema in prompt
                 sys_msg = system if strict else system + hint
                 try:
                     raw = _post_chat(p, model, [{"role": "system", "content": sys_msg}, *messages], schema, strict, timeout)
@@ -196,9 +217,15 @@ def chat_json(chain: list[Provider], system: str, messages: list[dict], schema: 
                         give_up_provider = True
                         break
                     if str(exc) == "rate_limited":
+                        wait = float(exc.detail or 0)
+                        if not waited and 0 < wait <= MAX_WAIT:  # a short pause beats a weaker model
+                            waited = True
+                            time.sleep(wait + 0.3)
+                            continue
                         break  # try the next model
                 except (ValidationError, ValueError):
                     last = ServiceError("bad_response")
+                strict_modes.pop(0)
             if give_up_provider:
                 break
     raise last

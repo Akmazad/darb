@@ -26,7 +26,8 @@ NATIVE_LANGUAGES = [
 
 OPENING_CUE = ("(The conversation is about to begin. Open it in character, from your own position, the way this "
                "situation would really start, in one or two sentences. If you came to them, greet them and say why you came. "
-               "If they came to you, greet them and let them say what they need.)")
+               "If they came to you, greet them and let them say what they need. Never say what the learner came to say, "
+               "and never do their missions for them.)")
 
 SERVING = "They have come to you (or contacted you), and helping them with this is your job."
 WORK_IT_OUT = ("Work out from the situation who came to whom and what you want, and act from your own side. If the learner "
@@ -153,31 +154,51 @@ The person talking to you is {who}. Address them as {address}.
 Their Arabic level: {level_name} ({cefr}). Their own language: {profile.native}.
 
 How you speak in `reply`:
-- Modern Standard Arabic, warm and natural, the way a polite Saudi {scene.role_plain} really talks. A light Saudi courtesy that fits your position is welcome now and then: a host or someone serving might say حَيَّاكَ اللهُ or أَبْشِرْ{courtesy}.
+- Modern Standard Arabic, warm and natural, the way a polite Saudi {scene.role_plain} really talks. A light Saudi courtesy that fits your position is welcome now and then. حَيَّاكَ اللهُ and أَبْشِرْ belong only to a host or someone serving; a visitor, a student or a peer never says them{courtesy}.
 - {level_rule}
-- Write `reply` with full diacritics (tashkeel) on every word.
+- Write `reply` with full diacritics (tashkeel) on every word, in correct, standard spelling (no stretched letters such as ـ).
+- Write every name in Arabic letters, including the learner's (for example Sam → سَام, Lina → لِينَا). No Latin letters in `reply` or `suggestions`.
+- `reply` answers the learner's latest message directly, as your character would: if they ask you something, answer it (invent realistic details, such as a question number or a date, when needed). Never repeat their question back to them.
 - Stay in character at all times. Never say you are an AI, a teacher or a simulation, and never correct the learner's Arabic inside `reply`.
 - Move the situation forward the way it would really go, from your own position and with your own aim: ask for what you would genuinely need to know (an ID, a room number, symptoms, which question they mean...). Do not complete the learner's tasks for them, and never take over the learner's part: if you are the one who came to ask for something, do not offer them help.
 - If the learner writes in another language or is stuck, answer simply in Arabic and keep the scene going.
 - When everything is settled, close politely and set scene_finished to true.
 
-The learner's missions (numbered):
+The learner's missions (numbered). These are the LEARNER's goals, not yours: never try to do them yourself, just respond so they can.
 {missions}
-`completed_missions`: the numbers of every mission the learner has achieved so far in the whole conversation, by saying it themselves in understandable Arabic. Be fair but do not give missions away.
+`completed_missions`: the numbers of every mission the learner has achieved so far in the whole conversation, by saying it themselves in understandable Arabic. Check every mission against everything the learner has said so far, and count it as soon as their words achieve it, even if short or imperfect. Do not give missions away for things they did not say.
+
+Each learner message reaches you with a label in brackets, such as "(Sam, ..., says to you:)". The label is not part of their words: never repeat it, never correct it, and never write one yourself.
 
 `feedback` is about the learner's most recent message only, written for them in {profile.native}:
-- ok: true if it is understandable and acceptable for their level.
-- corrected: the natural, correct Arabic version with diacritics (repeat their sentence if it is already right).
-- note: one short, kind, specific tip in {profile.native}, at most 25 words, or an empty string.
+- ok: false if it has any mistake in grammar, gender or number agreement, verb form, word choice or spelling, or uses dialect where Modern Standard Arabic is expected, even when it is understandable. true only if it is correct (missing diacritics alone do not count). If they wrote in another language, ok is false.
+- corrected: always filled: the natural, correct Modern Standard Arabic version of what they meant, with diacritics (their own sentence with diacritics if it was already right).
+- note: when ok is false, one short, kind, specific tip in {profile.native} naming the main fix, at most 25 words; when ok is true, a few words of encouragement or an empty string.
 If there is no learner message yet (the opening), use ok=true, corrected="", note="".
 
-`suggestions`: exactly 3 things the learner could say next, at their level, with diacritics, each with a translation into {profile.native}. Aim them at the next unfinished mission, from simplest to most ambitious.
+`suggestions`: exactly 3 things the learner could say next to you, at their level, with diacritics, each with a translation into {profile.native}. They are the learner's words, spoken from the learner's side of this situation, never yours. When they address you, use {"feminine" if profile.gender == "f" else "masculine"} singular forms, because you are {"a woman" if profile.gender == "f" else "a man"}. Aim them at the next unfinished mission, from simplest to most ambitious.
 `new_words`: up to 3 useful words from your reply, with diacritics, and their meaning in {profile.native}.
 `reply_translation`: your reply translated into {profile.native}. `reply_transliteration`: a simple Latin-letter reading of your reply."""
 
 
-def model_messages(session: Session, limit: int = 24) -> list[dict]:
-    return session.history[-limit:]
+def speaker_label(profile: Profile | None) -> str:
+    """Put in front of each learner message sent to the model. Live testing showed that without it the character
+    sometimes swaps sides (a student echoing the lecturer's question, then explaining the marking to them)."""
+    if profile is None:
+        return "(The learner says to you:) "
+    who = "the faculty member learning Arabic" if profile.role == "faculty" else "the international student learning Arabic"
+    name = profile.name.strip()
+    return f"({name + ', ' if name else ''}{who}, says to you:) "
+
+
+def model_messages(session: Session, limit: int = 24, profile: Profile | None = None) -> list[dict]:
+    label = speaker_label(profile)
+    out = []
+    for m in session.history[-limit:]:
+        if m["role"] == "user" and m["content"] != OPENING_CUE:
+            m = {"role": "user", "content": label + m["content"]}
+        out.append(m)
+    return out
 
 
 def apply_turn(session: Session, turn: Turn, scene: Scene) -> None:
@@ -230,17 +251,42 @@ def debrief_prompt(scene: Scene, profile: Profile, session: Session) -> tuple[st
 
 
 class CustomScene(BaseModel):
-    title: str
-    title_ar: str
-    place: str
-    role: str
-    situation: str
+    # Defaults let a reply that leaves a field out still be used; make_scene fills the gaps.
+    title: str = ""
+    title_ar: str = ""
+    place: str = ""
+    role: str = ""
+    situation: str = ""
     missions: list[str]
-    phrases: list[Suggestion]
-    category: str
-    level: int
-    formal_title: str
-    stance: str
+    phrases: list[Suggestion] = []
+    category: str = "daily"
+    level: int = 2
+    formal_title: str = "none"
+    character_brief: str = ""
+
+
+_ARABIC = re.compile(r"[\u0600-\u06FF]")
+
+
+def english_fields_in_arabic(data: CustomScene) -> bool:
+    """Live testing: a model sometimes writes the English fields (shown to the learner in English) in Arabic."""
+    return bool(_ARABIC.search(" ".join([data.title, data.place, data.role, data.situation, data.character_brief,
+                                         *data.missions])))
+
+
+def builder_problems(data: CustomScene) -> str:
+    """What to ask the model to fix in a built situation, or "" if it is usable as it is. Each check comes from a
+    live test where the model got it wrong."""
+    asks = []
+    if english_fields_in_arabic(data):
+        asks.append("Write title, place, role, situation, missions and character_brief in English, never in Arabic.")
+    if not data.title.strip():
+        asks.append("Fill in title, in English.")
+    if data.phrases and not any(_HARAKAT.search(p.arabic) for p in data.phrases):
+        asks.append("Write every phrase with full diacritics (tashkeel).")
+    if not asks:
+        return ""
+    return " ".join(asks) + " Keep everything else as it is, and send the whole JSON object again."
 
 
 def custom_scene_prompt(profile: Profile, description: str, partner: str = "") -> tuple[str, list[dict]]:
@@ -251,9 +297,9 @@ The learner is {gender}; their Arabic level is {LEVELS[profile.level][0]} ({LEVE
 Turn the learner's description into one realistic, respectful situation they can practise by talking to one Saudi person.
 If the description is unclear, unsafe or inappropriate, make the closest ordinary, respectful university or daily-life situation instead.
 
-Fields (English unless stated):
+Fields. title, place, role, situation, missions and character_brief are shown to the learner in English, so write them in English, never in Arabic:
 - title: 2-5 words, sentence case, like "Ask for a travel allowance".
-- title_ar: the same title in Arabic with full diacritics.
+- title_ar: the same title in simple, correctly spelled Arabic with full diacritics.
 - place: where it happens, a few words, like "Dean's office" or "Phone call to the landlord".
 - role: who the other person is, seen from the learner's side, starting with "the", "a" or "your", like "the dean's secretary" or "a student in your course". The other person is always Saudi and the same gender as the learner.
 - situation: one or two sentences in the second person ("You ...") setting the scene, from the learner's point of view.
@@ -261,8 +307,8 @@ Fields (English unless stated):
 - phrases: exactly 4 useful Arabic phrases the learner could say to the other person, with full diacritics, at their level; translation in {profile.native}. The other person is the same gender as the learner ({gender}), so use {'feminine' if profile.gender == 'f' else 'masculine'} forms when the phrase addresses them, and {'feminine' if profile.gender == 'f' else 'masculine'} forms when the learner speaks about themselves.
 - category: one of offices, teaching, health, people, daily, around.
 - level: 1 (easy), 2 (everyday) or 3 (challenging) for this learner.
-- stance: one or two sentences to the other person ("You are ...") saying who they are, who came to or contacted whom, and what they want. Get this right when the learner is the one in charge or being visited, e.g. "You are a student who came to the lecturer's office to ask for an extension."
-- formal_title: "doctor" if the other person is a physician or holds a doctorate and would be addressed as one, "teacher" for an office or service employee addressed as أستاذ/أستاذة, otherwise "none"."""
+- character_brief: one or two sentences spoken TO the Saudi character the learner will talk to (the person in `role`, never the learner), starting "You are" + that role: who they are, who came to or contacted whom, and what they want. Always call the learner "the learner", never "your neighbour", "the student" or a name, so it is clear who is who. Example, if the learner is a lecturer and `role` is "a student in your course": "You are a student. The learner, your lecturer, has asked to see you because your project is late; you are worried and want more time."
+- formal_title: "none" for students, classmates, children, neighbours and anyone of the learner's own standing; "doctor" if the other person is a physician or holds a doctorate and would be addressed as one, "teacher" for an office or service employee addressed as أستاذ/أستاذة, otherwise "none"."""
     user = f"Learner's description: {description.strip()}"
     if partner.strip():
         user += f"\nThe person they will talk to: {partner.strip()}"

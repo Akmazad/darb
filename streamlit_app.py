@@ -358,7 +358,8 @@ def take_turn(student_text: str | None, spoken: bool = False) -> None:
     else:
         coach.add_student_line(session, student_text, spoken)
     try:
-        turn, engine = llm.chat_json(chain(), coach.system_prompt(scene, profile), coach.model_messages(session), coach.Turn)
+        turn, engine = llm.chat_json(chain(), coach.system_prompt(scene, profile),
+                                     coach.model_messages(session, profile=profile), coach.Turn)
         if not turn.reply.strip():
             raise llm.ServiceError("bad_response")
     except llm.ServiceError as exc:
@@ -565,11 +566,20 @@ def build_custom(profile: coach.Profile) -> None:
     with st.spinner("Setting the scene…"):
         try:
             data, _ = llm.chat_json(chain(), system, msgs, coach.CustomScene)
+            if problems := coach.builder_problems(data):  # ask once for what it left out or got wrong
+                again = msgs + [{"role": "assistant", "content": data.model_dump_json()},
+                                {"role": "user", "content": problems}]
+                try:
+                    fixed, _ = llm.chat_json(chain(), system, again, coach.CustomScene)
+                    if len(coach.builder_problems(fixed)) < len(problems):
+                        data = fixed
+                except llm.ServiceError:
+                    pass  # keep the first version: usable, if imperfect
             sid = f"custom_{datetime.now():%Y%m%d%H%M%S}_{secrets.token_hex(2)}"
             scene = make_scene(sid, profile.role or "student", title=data.title, title_ar=data.title_ar, place=data.place,
                                role=data.role, situation=data.situation, missions=data.missions,
                                phrases=[(p.arabic, p.translation) for p in data.phrases], category=data.category,
-                               level=data.level, formal_title=data.formal_title, stance=data.stance)
+                               level=data.level, formal_title=data.formal_title, stance=data.character_brief)
         except llm.ServiceError as exc:
             st.session_state.create_error = ERRORS[error_code(exc)]
             return

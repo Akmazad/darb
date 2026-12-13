@@ -146,7 +146,8 @@ def test_transcribe(monkeypatch):
 
 
 def test_model_picking():
-    assert llm.pick_groq_models(["openai/gpt-oss-20b", "x"]) == ["openai/gpt-oss-20b"]
+    assert llm.pick_groq_models(["qwen/qwen3.8-27b", "openai/gpt-oss-20b", "x"]) == ["qwen/qwen3.8-27b"]
+    assert "openai/gpt-oss-20b" not in llm.GROQ_CHAT_MODELS
     assert llm.pick_groq_models([]) == llm.GROQ_CHAT_MODELS
     picked = llm.pick_gemini_models(["models/gemini-2.5-flash", "models/gemini-3.6-flash", "models/gemini-3.6-flash-lite",
                                      "models/gemini-3.6-flash-image"])
@@ -259,4 +260,93 @@ def test_old_custom_scenes_do_not_assume_the_character_serves():
     prompt = coach.system_prompt(old, coach.Profile(role="faculty", gender="f"))
     assert coach.WORK_IT_OUT in prompt and coach.SERVING not in prompt
     system, _ = coach.custom_scene_prompt(coach.Profile(gender="f", role="faculty"), "Tell a student their project is late")
-    assert "feminine forms when the phrase addresses them" in system and "stance" in system
+    assert "feminine forms when the phrase addresses them" in system and "character_brief" in system
+
+
+def test_short_rate_limit_waits_for_the_best_model(monkeypatch):
+    calls, slept = [], []
+
+    def post(p, model, messages, schema, strict, timeout):
+        calls.append(model)
+        if len(calls) == 1:
+            raise llm.ServiceError("rate_limited", "2.5")
+        return '{"reply": "x"}'
+
+    class Out(coach.BaseModel):
+        reply: str
+
+    monkeypatch.setattr(llm, "_post_chat", post)
+    monkeypatch.setattr(llm.time, "sleep", slept.append)
+    out, engine = llm.chat_json([llm.Provider("Groq", llm.GROQ_BASE, "k", ["best", "weaker"])], "s", [], Out)
+    assert calls == ["best", "best"] and slept == [2.8] and engine.endswith("best")
+
+
+def test_long_rate_limit_moves_on(monkeypatch):
+    calls = []
+
+    def post(p, model, messages, schema, strict, timeout):
+        calls.append(model)
+        if model == "best":
+            raise llm.ServiceError("rate_limited", "45")
+        return '{"reply": "x"}'
+
+    class Out(coach.BaseModel):
+        reply: str
+
+    monkeypatch.setattr(llm, "_post_chat", post)
+    monkeypatch.setattr(llm.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError("should not wait")))
+    _, engine = llm.chat_json([llm.Provider("Groq", llm.GROQ_BASE, "k", ["best", "weaker"])], "s", [], Out)
+    assert calls == ["best", "weaker"] and engine.endswith("weaker")
+
+
+def test_prompt_rules_from_live_testing():
+    p = coach.Profile(name="Lina", role="faculty", gender="f")
+    prompt = coach.system_prompt(BY_ID["phone_exam"], p)
+    assert "Arabic letters" in prompt and "never yours" in prompt and "feminine singular" in prompt
+    assert "a visitor, a student or a peer never says them" in prompt
+
+
+def test_learner_lines_are_labelled_for_the_model():
+    s = coach.Session("grade")
+    s.history.append({"role": "user", "content": coach.OPENING_CUE})
+    s.history.append({"role": "assistant", "content": "مرحبا"})
+    coach.add_student_line(s, "أي سؤال تقصد؟")
+    msgs = coach.model_messages(s, profile=coach.Profile(name="Sam", role="faculty"))
+    assert msgs[0]["content"] == coach.OPENING_CUE
+    assert msgs[2]["content"] == "(Sam, the faculty member learning Arabic, says to you:) أي سؤال تقصد؟"
+    assert s.history[2]["content"] == "أي سؤال تقصد؟" and s.lines[-1].arabic == "أي سؤال تقصد؟"  # only the model sees it
+
+
+def test_students_never_get_a_title():
+    from core.scenes import NONE, make_scene
+    sc = make_scene("custom_t", "faculty", title="t", title_ar="ت", place="p", role="a student in your course",
+                    situation="s", missions=["m"], phrases=[], category="teaching", level=2, formal_title="teacher")
+    assert sc.title_prefix == NONE
+    sc = make_scene("custom_u", "faculty", title="t", title_ar="ت", place="p", role="the dean's secretary",
+                    situation="s", missions=["m"], phrases=[], category="offices", level=2, formal_title="teacher")
+    assert sc.title_prefix != NONE
+
+
+def test_builder_reply_without_english_title_still_parses():
+    data = coach.CustomScene.model_validate_json('{"title_ar": "اطلب الهدوء", "missions": ["Greet her"]}')
+    assert data.title == "" and data.level == 2 and not coach.english_fields_in_arabic(data)
+    assert "Fill in title" in coach.builder_problems(data)
+    arabic = coach.CustomScene.model_validate({"missions": ["ابدئي بالتحية"], "role": "جارتك"})
+    assert coach.english_fields_in_arabic(arabic)
+
+
+def test_builder_asks_for_missing_diacritics_only_when_none():
+    bare = coach.CustomScene.model_validate({"title": "Noise", "missions": ["Greet her"],
+                                             "phrases": [{"arabic": "مساء الخير", "translation": "Good evening"}]})
+    assert "diacritics" in coach.builder_problems(bare)
+    ok = coach.CustomScene.model_validate({"title": "Noise", "missions": ["Greet her"],
+                                           "phrases": [{"arabic": "مَسَاءُ الخَيْرِ", "translation": "Good evening"}]})
+    assert coach.builder_problems(ok) == ""
+
+
+def test_schema_keeps_a_field_called_title():
+    """The builder's English title was silently dropped from the schema the model saw."""
+    schema = llm._strict_schema(coach.CustomScene)
+    assert "title" in schema["properties"] and "title" in schema["required"]
+    assert "title" not in schema["properties"]["title"]  # the keyword is still stripped
+    assert schema["additionalProperties"] is False

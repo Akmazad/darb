@@ -513,6 +513,10 @@ CAST = {"m": [FAHAD, ABDULLAH, SULTAN, KHALID, MAJED, SAAD, TURKI, FAISAL, NASSE
 _PREFIX = {"doctor": DR, "teacher": ("الأُسْتَاذ", "الأُسْتَاذَة"), "none": NONE}
 
 
+# People who are never addressed with أستاذ/دكتور, whatever the model suggests.
+_NO_TITLE = re.compile(r"\b(student|classmate|pupil|child|son|daughter|neighbou?r|roommate|friend)s?\b", re.I)
+
+
 def make_scene(scene_id: str, audience: str, *, title: str, title_ar: str, place: str, role: str, situation: str,
                missions: list[str], phrases: list[tuple[str, str]], category: str, level: int, formal_title: str,
                stance: str = "") -> Scene:
@@ -529,5 +533,5 @@ def make_scene(scene_id: str, audience: str, *, title: str, title_ar: str, place
         scene_id, audience, category if category in CATEGORIES else "daily", min(3, max(1, int(level))),
         title.strip()[:60] or "Your situation", title_ar.strip()[:60], place.strip()[:80], role[:80], situation.strip()[:400],
         missions, clean, CAST["m"][pick % len(CAST["m"])], CAST["f"][pick % len(CAST["f"])],
-        _PREFIX.get(formal_title.strip().lower(), NONE), stance.strip()[:400],
+        NONE if _NO_TITLE.search(role) else _PREFIX.get(formal_title.strip().lower(), NONE), stance.strip()[:400],
     )
