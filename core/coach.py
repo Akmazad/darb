@@ -5,8 +5,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from core import llm
 from core.scenes import Scene
 
 LEVELS = {
@@ -68,12 +69,16 @@ class Word(BaseModel):
 
 
 class Turn(BaseModel):
-    reply: str
+    # Written first, so the model fixes who is who before it writes a word of Arabic (live testing: it swapped sides).
+    you_are: str = Field("", description="A few English words: who YOU are in this scene, e.g. 'Faisal, the student'.")
+    learner_is: str = Field("", description="A few English words: who the LEARNER is, e.g. 'Dr Sam, my lecturer'.")
+    reply: str = Field(description="What YOU, the character, say next, answering the learner's latest message.")
     reply_translation: str
     reply_transliteration: str
     feedback: Feedback
     completed_missions: list[int]
-    suggestions: list[Suggestion]
+    suggestions: list[Suggestion] = Field(description="Three things the LEARNER could say next to you, in the "
+                                                      "learner's role, never your own lines.")
     new_words: list[Word]
     scene_finished: bool
 
@@ -128,6 +133,16 @@ class Profile:
     role: str = ""  # "student" | "faculty" ("" until chosen; treated as student)
 
 
+def learner_is(scene: Scene, profile: Profile) -> str:
+    """Who the learner is in this scene, as the character sees them."""
+    name = profile.name.strip()
+    if profile.role == "faculty":
+        who = f"Dr {name}" if name else "a lecturer"
+        return f"{who}, {scene.learner_role or 'a faculty member at the university who has come to you'}"
+    who = name or "the learner"
+    return f"{who}, {scene.learner_role or 'an international student at the university who has come to you'}"
+
+
 def system_prompt(scene: Scene, profile: Profile) -> str:
     person = scene.person(profile.gender)
     level_name, cefr, level_rule = LEVELS[profile.level]
@@ -144,7 +159,10 @@ def system_prompt(scene: Scene, profile: Profile) -> str:
     else:
         who = f"{name or 'the student'}, an international student at Imam Mohammad Ibn Saud Islamic University who is learning Arabic"
     courtesy = "; a student speaking to a lecturer stays respectful and says يَا دُكْتُور" if profile.role == "faculty" else ""
-    return f"""You are {(title + ' ').lstrip()}{person.name_ar} ({person.name_en}). To the learner you are {scene.role}.
+    return f"""WHO IS WHO, never mix this up: YOU are {person.name_en} ({scene.role_plain}). The LEARNER is {learner_is(scene, profile)}.
+Your `reply` is always your own words as {person.name_en}. `suggestions` are always the learner's words. If the learner asks you a question, you answer it; you never ask it back.
+
+You are {(title + ' ').lstrip()}{person.name_ar} ({person.name_en}). To the learner you are {scene.role}.
 The next two lines are written from the learner's side: there, "you" and "your" mean the learner, not you.
 Place: {scene.place}, in Riyadh, Saudi Arabia.
 Situation: {scene.situation}
@@ -217,6 +235,49 @@ def apply_turn(session: Session, turn: Turn, scene: Scene) -> None:
     session.finished = session.finished or turn.scene_finished or session.done == valid
 
 
+_PUNCT = re.compile(r"[^\w\s]|_")
+_VOCATIVE = re.compile(r"\bيا\s+\S+")
+
+
+def _words(text: str) -> set[str]:
+    text = _VOCATIVE.sub(" ", _PUNCT.sub(" ", strip_harakat(text)))
+    return {w.removeprefix("ال") for w in text.split() if len(w) > 1}
+
+
+def is_echo(reply: str, learner_text: str | None) -> bool:
+    """True when the character mostly repeats the learner's own line back (a role swap seen in live testing)."""
+    if not learner_text:
+        return False
+    mine, theirs = _words(reply), _words(learner_text)
+    if len(theirs) < 2 or not mine:
+        return False
+    shared = len(mine & theirs)
+    return shared / len(theirs) >= 0.6 and shared / len(mine) >= 0.5
+
+
+def echo_fix(scene: Scene, profile: Profile) -> str:
+    person = scene.person(profile.gender)
+    return (f"\n\nCORRECTION: your last draft repeated the learner's own words back to them. You are {person.name_en}, "
+            f"{scene.role_plain}; the learner is {learner_is(scene, profile)}. Answer what the learner just said, "
+            "from your own side, with new information. Do not repeat or rephrase their question.")
+
+
+def generate_turn(chain: list, scene: Scene, profile: Profile, session: Session) -> tuple[Turn, str]:
+    """The character's next turn. If it only echoes the learner's question, ask once more with a correction."""
+    system = system_prompt(scene, profile)
+    messages = model_messages(session, profile=profile)
+    turn, engine = llm.chat_json(chain, system, messages, Turn)
+    last = session.lines[-1].arabic if session.lines and session.lines[-1].speaker == "you" else None
+    if is_echo(turn.reply, last):
+        try:
+            again, engine2 = llm.chat_json(chain, system + echo_fix(scene, profile), messages, Turn)
+            if not is_echo(again.reply, last) and again.reply.strip():
+                return again, engine2
+        except llm.ServiceError:
+            pass  # keep the first answer rather than fail the turn
+    return turn, engine
+
+
 def add_student_line(session: Session, text: str, spoken: bool = False) -> None:
     session.lines.append(Line("you", text.strip(), spoken=spoken))
     session.history.append({"role": "user", "content": text.strip()})
@@ -263,6 +324,7 @@ class CustomScene(BaseModel):
     level: int = 2
     formal_title: str = "none"
     character_brief: str = ""
+    learner_role: str = ""
 
 
 _ARABIC = re.compile(r"[\u0600-\u06FF]")
@@ -308,6 +370,7 @@ Fields. title, place, role, situation, missions and character_brief are shown to
 - category: one of offices, teaching, health, people, daily, around.
 - level: 1 (easy), 2 (everyday) or 3 (challenging) for this learner.
 - character_brief: one or two sentences spoken TO the Saudi character the learner will talk to (the person in `role`, never the learner), starting "You are" + that role: who they are, who came to or contacted whom, and what they want. Always call the learner "the learner", never "your neighbour", "the student" or a name, so it is clear who is who. Example, if the learner is a lecturer and `role` is "a student in your course": "You are a student. The learner, your lecturer, has asked to see you because your project is late; you are worried and want more time."
+- learner_role: a few English words saying who the learner is in this scene, from the character's side, e.g. "your lecturer, who asked to see you" or "your neighbour from the next room".
 - formal_title: "none" for students, classmates, children, neighbours and anyone of the learner's own standing; "doctor" if the other person is a physician or holds a doctorate and would be addressed as one, "teacher" for an office or service employee addressed as أستاذ/أستاذة, otherwise "none"."""
     user = f"Learner's description: {description.strip()}"
     if partner.strip():

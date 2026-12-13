@@ -350,3 +350,38 @@ def test_schema_keeps_a_field_called_title():
     assert "title" in schema["properties"] and "title" in schema["required"]
     assert "title" not in schema["properties"]["title"]  # the keyword is still stripped
     assert schema["additionalProperties"] is False
+
+
+def test_echo_of_the_learners_question_is_caught():
+    # The exact exchange from a screenshot: the student asked the lecturer's question back.
+    learner = "أَيُّ سُؤَالٍ تَقْصِدُهُ فِي الدَّرَجَةِ؟"
+    assert coach.is_echo("يَا دُكْتُور، أَيُّ سُؤَالٍ فِي الامْتِحَانِ تَقْصِدُهُ؟", learner)
+    assert not coach.is_echo("أَقْصِدُ السُّؤَالَ الرَّابِعَ يَا دُكْتُور، عَنْ أَسْبَابِ الحَرْبِ.", learner)
+    assert not coach.is_echo("أَهْلًا", None)
+
+
+def test_echo_triggers_one_corrected_retry(monkeypatch):
+    scene, prof = BY_ID["grade"], coach.Profile(name="Sam", role="faculty")
+    s = coach.Session("grade")
+    s.history.append({"role": "user", "content": coach.OPENING_CUE})
+    s.history.append({"role": "assistant", "content": "جِئْتُ بِخُصُوصِ دَرَجَتِي"})
+    coach.add_student_line(s, "أي سؤال تقصد؟")
+    systems = []
+
+    def fake(chain, system, messages, schema, timeout=45.0):
+        systems.append(system)
+        reply = "يَا دُكْتُور، أَيُّ سُؤَالٍ تَقْصِدُ؟" if len(systems) == 1 else "أَقْصِدُ السُّؤَالَ الرَّابِعَ."
+        return schema.model_validate({"reply": reply, "reply_translation": "", "reply_transliteration": "",
+                                      "feedback": {"ok": True, "corrected": "", "note": ""}, "completed_missions": [1],
+                                      "suggestions": [], "new_words": [], "scene_finished": False}), "fake"
+
+    monkeypatch.setattr(llm, "chat_json", fake)
+    turn, _ = coach.generate_turn([], scene, prof, s)
+    assert turn.reply == "أَقْصِدُ السُّؤَالَ الرَّابِعَ." and len(systems) == 2 and "CORRECTION" in systems[1]
+
+
+def test_prompt_states_who_is_who():
+    prompt = coach.system_prompt(BY_ID["grade"], coach.Profile(name="Sam", role="faculty"))
+    assert prompt.startswith("WHO IS WHO") and "The LEARNER is Dr Sam, your lecturer, whose office you came to" in prompt
+    schema = llm._strict_schema(coach.Turn)
+    assert list(schema["properties"])[:3] == ["you_are", "learner_is", "reply"]

@@ -39,6 +39,8 @@ class Scene:
     title_prefix: tuple[str, str] = ("الأُسْتَاذ", "الأُسْتَاذَة")
     # The other person's own position: who came to whom and what they want. Empty = they serve or help the learner.
     stance: str = ""
+    # Who the learner is in this scene, from the character's side ("the lecturer whose office you came to").
+    learner_role: str = ""
 
     def person(self, gender: str) -> Person:
         return self.female if gender == "f" else self.male
@@ -486,7 +488,19 @@ STANCES = {
     "landlord": "You own the flat. Your tenant is phoning you about a problem in it.",
     "taxi": "You are the driver. Your passenger booked this ride and has just got into your car.",
 }
-SCENES = [replace(sc, stance=STANCES.get(sc.id, "")) for sc in SCENES]
+LEARNER_ROLES = {
+    "grade": "your lecturer, whose office you came to",
+    "first_lecture": "the new lecturer of your section",
+    "phone_exam": "the lecturer invigilating your exam",
+    "colleague": "a new faculty member who has just joined your department",
+    "classmate": "a classmate of yours, an international student",
+    "group": "your partner in the project group",
+    "chair": "a lecturer in your department",
+    "projector": "a lecturer phoning the IT help desk",
+    "landlord": "your tenant",
+    "taxi": "your passenger",
+}
+SCENES = [replace(sc, stance=STANCES.get(sc.id, ""), learner_role=LEARNER_ROLES.get(sc.id, "")) for sc in SCENES]
 BY_ID = {s.id: s for s in SCENES}
 
 _CHOICE = re.compile(r"\{([^{}|]*)\|([^{}|]*)\}")
@@ -519,7 +533,7 @@ _NO_TITLE = re.compile(r"\b(student|classmate|pupil|child|son|daughter|neighbou?
 
 def make_scene(scene_id: str, audience: str, *, title: str, title_ar: str, place: str, role: str, situation: str,
                missions: list[str], phrases: list[tuple[str, str]], category: str, level: int, formal_title: str,
-               stance: str = "") -> Scene:
+               stance: str = "", learner_role: str = "") -> Scene:
     """Build a Scene from model output, clamping anything out of range."""
     missions = tuple(m.strip() for m in missions if m.strip())[:3]
     if not missions:
@@ -534,4 +548,5 @@ def make_scene(scene_id: str, audience: str, *, title: str, title_ar: str, place
         title.strip()[:60] or "Your situation", title_ar.strip()[:60], place.strip()[:80], role[:80], situation.strip()[:400],
         missions, clean, CAST["m"][pick % len(CAST["m"])], CAST["f"][pick % len(CAST["f"])],
         NONE if _NO_TITLE.search(role) else _PREFIX.get(formal_title.strip().lower(), NONE), stance.strip()[:400],
+        learner_role.strip()[:120],
     )
