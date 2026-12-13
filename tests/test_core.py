@@ -249,3 +249,14 @@ def test_custom_scene_keeps_its_stance():
                     missions=["m"], phrases=[], category="teaching", level=2, formal_title="none",
                     stance="You are a student who came to ask for an extension.")
     assert sc.stance.startswith("You are a student")
+
+
+def test_old_custom_scenes_do_not_assume_the_character_serves():
+    from core.scenes import make_scene
+    old = make_scene("custom_20261201120000", "faculty", title="Late project", title_ar="مشروع متأخر", place="Your office",
+                     role="a student in your course", situation="You tell a student their project is late.",
+                     missions=["Say it is late"], phrases=[], category="teaching", level=2, formal_title="none")
+    prompt = coach.system_prompt(old, coach.Profile(role="faculty", gender="f"))
+    assert coach.WORK_IT_OUT in prompt and coach.SERVING not in prompt
+    system, _ = coach.custom_scene_prompt(coach.Profile(gender="f", role="faculty"), "Tell a student their project is late")
+    assert "feminine forms when the phrase addresses them" in system and "stance" in system

@@ -29,6 +29,16 @@ OPENING_CUE = ("(The conversation is about to begin. Open it in character, from 
                "If they came to you, greet them and let them say what they need.)")
 
 SERVING = "They have come to you (or contacted you), and helping them with this is your job."
+WORK_IT_OUT = ("Work out from the situation who came to whom and what you want, and act from your own side. If the learner "
+               "is the one in charge or the one you came to see, do not offer them help: say what brought you or answer them.")
+
+
+def stance_for(scene: Scene) -> str:
+    """The character's own position. Situations a learner described themselves (before stances existed) get no default
+    assumption that the character is serving them."""
+    if scene.stance:
+        return scene.stance
+    return WORK_IT_OUT if scene.id.startswith("custom_") else SERVING
 
 _HARAKAT = re.compile(r"[ؐ-ًؚ-ٰٟۖ-ۭ]")
 
@@ -137,7 +147,7 @@ def system_prompt(scene: Scene, profile: Profile) -> str:
 The next two lines are written from the learner's side: there, "you" and "your" mean the learner, not you.
 Place: {scene.place}, in Riyadh, Saudi Arabia.
 Situation: {scene.situation}
-Your own position in this scene: {scene.stance or SERVING}
+Your own position in this scene: {stance_for(scene)}
 
 The person talking to you is {who}. Address them as {address}.
 Their Arabic level: {level_name} ({cefr}). Their own language: {profile.native}.
@@ -245,10 +255,10 @@ Fields (English unless stated):
 - title: 2-5 words, sentence case, like "Ask for a travel allowance".
 - title_ar: the same title in Arabic with full diacritics.
 - place: where it happens, a few words, like "Dean's office" or "Phone call to the landlord".
-- role: who the other person is, starting with "the", "a" or "your", like "the dean's secretary".
+- role: who the other person is, seen from the learner's side, starting with "the", "a" or "your", like "the dean's secretary" or "a student in your course". The other person is always Saudi and the same gender as the learner.
 - situation: one or two sentences in the second person ("You ...") setting the scene, from the learner's point of view.
 - missions: exactly 3 short, concrete things the learner must achieve by speaking, in order, each under 10 words.
-- phrases: exactly 4 useful Arabic phrases for this situation, with full diacritics, gender-correct for the learner, at their level; translation in {profile.native}.
+- phrases: exactly 4 useful Arabic phrases the learner could say to the other person, with full diacritics, at their level; translation in {profile.native}. The other person is the same gender as the learner ({gender}), so use {'feminine' if profile.gender == 'f' else 'masculine'} forms when the phrase addresses them, and {'feminine' if profile.gender == 'f' else 'masculine'} forms when the learner speaks about themselves.
 - category: one of offices, teaching, health, people, daily, around.
 - level: 1 (easy), 2 (everyday) or 3 (challenging) for this learner.
 - stance: one or two sentences to the other person ("You are ...") saying who they are, who came to or contacted whom, and what they want. Get this right when the learner is the one in charge or being visited, e.g. "You are a student who came to the lecturer's office to ask for an extension."
