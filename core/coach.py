@@ -24,8 +24,11 @@ NATIVE_LANGUAGES = [
     "Hausa", "Soomaali", "Русский", "中文", "Español", "Português",
 ]
 
-OPENING_CUE = ("(The conversation is about to begin. Open it in character, the way this situation would really start: "
-               "greet them and say one or two sentences.)")
+OPENING_CUE = ("(The conversation is about to begin. Open it in character, from your own position, the way this "
+               "situation would really start, in one or two sentences. If you came to them, greet them and say why you came. "
+               "If they came to you, greet them and let them say what they need.)")
+
+SERVING = "They have come to you (or contacted you), and helping them with this is your job."
 
 _HARAKAT = re.compile(r"[ؐ-ًؚ-ٰٟۖ-ۭ]")
 
@@ -124,23 +127,27 @@ def system_prompt(scene: Scene, profile: Profile) -> str:
     if profile.role == "faculty":
         dr = "دُكْتُورَة" if profile.gender == "f" else "دُكْتُور"
         who = (f"{name or 'the lecturer'}, a non-Arabic-speaking faculty member at Imam Mohammad Ibn Saud Islamic University "
-               f"who is learning Arabic. Treat them with the respect due to a faculty member and call them {dr}"
-               f"{' ' + name if name else ''} when you use their name")
+               f"who is learning Arabic. Treat them with the respect due to a faculty member. Address them as {dr}"
+               f"{' ' + name if name else ''}, or يَا {dr}, the way people really call a lecturer, never with a preposition "
+               f"in front of the title")
     else:
         who = f"{name or 'the student'}, an international student at Imam Mohammad Ibn Saud Islamic University who is learning Arabic"
-    return f"""You are {(title + ' ').lstrip()}{person.name_ar} ({person.name_en}), {scene.role}.
+    courtesy = "; a student speaking to a lecturer stays respectful and says يَا دُكْتُور" if profile.role == "faculty" else ""
+    return f"""You are {(title + ' ').lstrip()}{person.name_ar} ({person.name_en}). To the learner you are {scene.role}.
+The next two lines are written from the learner's side: there, "you" and "your" mean the learner, not you.
 Place: {scene.place}, in Riyadh, Saudi Arabia.
-Situation, from the learner's point of view: {scene.situation}
+Situation: {scene.situation}
+Your own position in this scene: {scene.stance or SERVING}
 
 The person talking to you is {who}. Address them as {address}.
 Their Arabic level: {level_name} ({cefr}). Their own language: {profile.native}.
 
 How you speak in `reply`:
-- Modern Standard Arabic, warm and natural, the way a polite Saudi {scene.role_plain} really talks. A light Saudi courtesy such as حَيَّاكَ اللهُ or أَبْشِرْ is welcome now and then.
+- Modern Standard Arabic, warm and natural, the way a polite Saudi {scene.role_plain} really talks. A light Saudi courtesy that fits your position is welcome now and then: a host or someone serving might say حَيَّاكَ اللهُ or أَبْشِرْ{courtesy}.
 - {level_rule}
 - Write `reply` with full diacritics (tashkeel) on every word.
 - Stay in character at all times. Never say you are an AI, a teacher or a simulation, and never correct the learner's Arabic inside `reply`.
-- Move the situation forward the way it would really go: ask for details you would genuinely need (ID, room number, symptoms...). Do not complete the learner's tasks for them.
+- Move the situation forward the way it would really go, from your own position and with your own aim: ask for what you would genuinely need to know (an ID, a room number, symptoms, which question they mean...). Do not complete the learner's tasks for them, and never take over the learner's part: if you are the one who came to ask for something, do not offer them help.
 - If the learner writes in another language or is stuck, answer simply in Arabic and keep the scene going.
 - When everything is settled, close politely and set scene_finished to true.
 
@@ -223,6 +230,7 @@ class CustomScene(BaseModel):
     category: str
     level: int
     formal_title: str
+    stance: str
 
 
 def custom_scene_prompt(profile: Profile, description: str, partner: str = "") -> tuple[str, list[dict]]:
@@ -243,6 +251,7 @@ Fields (English unless stated):
 - phrases: exactly 4 useful Arabic phrases for this situation, with full diacritics, gender-correct for the learner, at their level; translation in {profile.native}.
 - category: one of offices, teaching, health, people, daily, around.
 - level: 1 (easy), 2 (everyday) or 3 (challenging) for this learner.
+- stance: one or two sentences to the other person ("You are ...") saying who they are, who came to or contacted whom, and what they want. Get this right when the learner is the one in charge or being visited, e.g. "You are a student who came to the lecturer's office to ask for an extension."
 - formal_title: "doctor" if the other person is a physician or holds a doctorate and would be addressed as one, "teacher" for an office or service employee addressed as أستاذ/أستاذة, otherwise "none"."""
     user = f"Learner's description: {description.strip()}"
     if partner.strip():

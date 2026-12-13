@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -37,6 +37,8 @@ class Scene:
     male: Person
     female: Person
     title_prefix: tuple[str, str] = ("الأُسْتَاذ", "الأُسْتَاذَة")
+    # The other person's own position: who came to whom and what they want. Empty = they serve or help the learner.
+    stance: str = ""
 
     def person(self, gender: str) -> Person:
         return self.female if gender == "f" else self.male
@@ -460,6 +462,31 @@ SCENES: list[Scene] = [
     ),
 ]
 
+# Where the other person is not simply serving the learner, say who they are, who came to whom and what they want.
+# Without this a model tends to play every character as a helpful receptionist ("How can I help you?").
+STANCES = {
+    "grade": "You are the student. You came to the lecturer's office because you are unhappy with your midterm mark and "
+             "want it raised. The lecturer is in charge here: you make your case politely and respectfully, and you never "
+             "offer them help.",
+    "first_lecture": "You are the class representative, a student in this section. Before the lecture starts you walk up "
+                     "to the new lecturer to introduce yourself and ask how the course will run. The lecturer is in charge: "
+                     "be respectful and never offer them help.",
+    "phone_exam": "You are a student sitting the midterm. The lecturer invigilating has just caught you looking at a phone "
+                  "under the desk. You are nervous and a little defensive at first. In the opening, don't greet them or "
+                  "offer help: just look up and react in a few words, for example by asking quietly whether something is wrong.",
+    "colleague": "You are a Saudi faculty member in the same department, an equal. You came over in the staff room to "
+                 "welcome your new colleague, introduce yourself and offer friendly help settling in.",
+    "classmate": "You are a Saudi student, an equal. You have just sat down next to them before the lecture and start a "
+                 "friendly chat, as one classmate to another.",
+    "group": "You are a student in the same project group, an equal. You have met to plan the presentation together and "
+             "share out the work.",
+    "chair": "You are the head of department. One of your lecturers has come to your office about a timetable problem. "
+             "Receive them kindly, as their senior colleague.",
+    "projector": "You work at the IT help desk and are answering a phone call from a lecturer.",
+    "landlord": "You own the flat. Your tenant is phoning you about a problem in it.",
+    "taxi": "You are the driver. Your passenger booked this ride and has just got into your car.",
+}
+SCENES = [replace(sc, stance=STANCES.get(sc.id, "")) for sc in SCENES]
 BY_ID = {s.id: s for s in SCENES}
 
 _CHOICE = re.compile(r"\{([^{}|]*)\|([^{}|]*)\}")
@@ -487,7 +514,8 @@ _PREFIX = {"doctor": DR, "teacher": ("الأُسْتَاذ", "الأُسْتَا
 
 
 def make_scene(scene_id: str, audience: str, *, title: str, title_ar: str, place: str, role: str, situation: str,
-               missions: list[str], phrases: list[tuple[str, str]], category: str, level: int, formal_title: str) -> Scene:
+               missions: list[str], phrases: list[tuple[str, str]], category: str, level: int, formal_title: str,
+               stance: str = "") -> Scene:
     """Build a Scene from model output, clamping anything out of range."""
     missions = tuple(m.strip() for m in missions if m.strip())[:3]
     if not missions:
@@ -501,5 +529,5 @@ def make_scene(scene_id: str, audience: str, *, title: str, title_ar: str, place
         scene_id, audience, category if category in CATEGORIES else "daily", min(3, max(1, int(level))),
         title.strip()[:60] or "Your situation", title_ar.strip()[:60], place.strip()[:80], role[:80], situation.strip()[:400],
         missions, clean, CAST["m"][pick % len(CAST["m"])], CAST["f"][pick % len(CAST["f"])],
-        _PREFIX.get(formal_title.strip().lower(), NONE),
+        _PREFIX.get(formal_title.strip().lower(), NONE), stance.strip()[:400],
     )

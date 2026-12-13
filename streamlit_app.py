@@ -569,7 +569,7 @@ def build_custom(profile: coach.Profile) -> None:
             scene = make_scene(sid, profile.role or "student", title=data.title, title_ar=data.title_ar, place=data.place,
                                role=data.role, situation=data.situation, missions=data.missions,
                                phrases=[(p.arabic, p.translation) for p in data.phrases], category=data.category,
-                               level=data.level, formal_title=data.formal_title)
+                               level=data.level, formal_title=data.formal_title, stance=data.stance)
         except llm.ServiceError as exc:
             st.session_state.create_error = ERRORS[error_code(exc)]
             return

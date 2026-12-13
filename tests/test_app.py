@@ -51,6 +51,7 @@ def fake(monkeypatch):
                 "missions": ["Say which conference", "Ask what is covered", "Ask how to apply", "extra"],
                 "phrases": [{"arabic": "أُرِيدُ دَعْمًا لِلسَّفَرِ", "translation": "I'd like travel support"}],
                 "category": "offices", "level": 7, "formal_title": "teacher",
+                "stance": "You are the dean's secretary. A lecturer has come to ask about travel funding.",
             }), "Groq · fake"
         if schema is coach.Debrief:
             return coach.Debrief.model_validate({

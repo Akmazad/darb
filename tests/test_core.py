@@ -226,3 +226,26 @@ def test_faculty_prompt_uses_title_and_role():
     assert "faculty member" in prompt and "دُكْتُور Sam" in prompt and "class representative" in prompt
     student = coach.system_prompt(BY_ID["registrar"], coach.Profile(name="Amina"))
     assert "international student" in student and "دُكْتُور" not in student
+
+
+def test_characters_who_come_to_the_learner_know_it():
+    """The grade dispute once opened with the student asking the lecturer "how can I help you?"."""
+    from core.scenes import BY_ID
+    from core import coach
+    faculty = coach.Profile(name="Sam", role="faculty")
+    grade = coach.system_prompt(BY_ID["grade"], faculty)
+    assert "You are the student" in grade and "never offer them help" in grade
+    assert "never with a preposition" in grade and "يَا دُكْتُور" in grade
+    for sid in ("first_lecture", "phone_exam", "colleague", "classmate", "group"):
+        assert BY_ID[sid].stance, sid
+    registrar = coach.system_prompt(BY_ID["registrar"], coach.Profile(role="student"))
+    assert coach.SERVING in registrar
+    assert "If you came to them" in coach.OPENING_CUE
+
+
+def test_custom_scene_keeps_its_stance():
+    from core.scenes import make_scene
+    sc = make_scene("custom_x", "faculty", title="t", title_ar="ت", place="p", role="a student", situation="s",
+                    missions=["m"], phrases=[], category="teaching", level=2, formal_title="none",
+                    stance="You are a student who came to ask for an extension.")
+    assert sc.stance.startswith("You are a student")
