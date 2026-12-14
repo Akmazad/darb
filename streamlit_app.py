@@ -31,11 +31,20 @@ ERRORS = {
     "no_stt": "Voice input needs a Groq key. You can still type.",
     "empty_audio": "That recording was silent. Try again, or type your reply.",
     "service": "The model service had a hiccup. Try again in a moment.",
+    "busy": "The model service is overloaded right now. Try again in a minute.",
+    "daily_limit": ("Today's free allowance for this key is nearly used up, so the models are asking Darb to wait several "
+                    "minutes. Try again later, or add a free Gemini key as a backup."),
 }
 
 
 def error_code(exc: Exception, fallback: str = "bad_response") -> str:
     code = str(exc)
+    if code == "rate_limited":
+        try:
+            if float(getattr(exc, "detail", "") or 0) > 120:  # minutes, not seconds: the daily allowance
+                return "daily_limit"
+        except ValueError:
+            pass
     if code in ERRORS:
         return code
     return "service" if code.startswith("http_5") else fallback

@@ -30,7 +30,25 @@ GROQ_CHAT_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
 # request allowance (100 a day per key at the time of writing), so the conversation's model keeps its requests.
 GROQ_CHECK_MODEL = "openai/gpt-oss-20b"
 GROQ_SUGGEST_MODEL = "qwen/qwen3.8-27b"  # the learner's suggested lines: likewise kept off the conversation's model
-MAX_WAIT = 30.0  # seconds worth waiting for the best model when the free tier says "try again in N s"
+MAX_WAIT = 30.0
+# Live testing: when Gemini is overloaded it either answers 503 at once or hangs for minutes. A backup that hangs is
+# worse than none, so give up on it sooner than on Groq.
+GEMINI_TIMEOUT = 20.0
+# A model that just said it is overloaded (or hung) is skipped for a while, so the next turn doesn't wait on it again.
+# Shared by everyone using this server process, which is the point: one learner's wait spares the others.
+COOLDOWN = 120.0
+_cooling: dict[str, float] = {}
+
+
+def _cool(p: "Provider", model: str) -> None:
+    _cooling[f"{p.name}/{model}"] = time.monotonic() + COOLDOWN
+
+
+def _ordered(p: "Provider") -> list[str]:
+    """The provider's models, those cooling down moved to the end (still tried if nothing else answers)."""
+    now = time.monotonic()
+    hot = [m for m in p.models if _cooling.get(f"{p.name}/{m}", 0) > now]
+    return [m for m in p.models if m not in hot] + hot  # seconds worth waiting for the best model when the free tier says "try again in N s"
 GEMINI_CHAT_HINTS = ["flash"]  # picks the newest non-lite "flash" model the key can see
 STT_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo"]
 TTS_MODEL = "canopylabs/orpheus-arabic-saudi"
@@ -112,7 +130,10 @@ def pick_gemini_models(available: list[str]) -> list[str]:
         return tuple(float(n) for n in nums[:1]) + (("preview" not in m and "exp" not in m),)
 
     flash.sort(key=version, reverse=True)
-    return flash[:2] or ["gemini-flash-latest"]
+    # Last resort: live testing found the main Flash models overloaded ("high demand") while Flash-Lite answered at once.
+    lite = sorted((m for m in ids if re.search(r"flash-lite", m) and not re.search(r"image|tts|audio|live", m)),
+                  key=version, reverse=True)
+    return (flash[:2] or ["gemini-flash-latest"]) + lite[:1]
 
 
 def prefer(chain: list[Provider], model: str) -> list[Provider]:
@@ -191,11 +212,16 @@ def _post_chat(p: Provider, model: str, messages: list[dict], schema: type[BaseM
         body["response_format"] = {"type": "json_object"}
     if p.name == "Groq" and model.startswith("openai/gpt-oss"):
         body["reasoning_effort"] = effort
+    elif p.name == "Gemini":
+        body["reasoning_effort"] = "low"  # it is the backup: answer quickly rather than think at length
+        timeout = min(timeout, GEMINI_TIMEOUT)
     r = requests.post(f"{p.base}/chat/completions", headers=p.headers, json=body, timeout=timeout)
     if r.status_code == 429:
         raise ServiceError("rate_limited", _retry_after(r))
     if r.status_code in (401, 403):
         raise ServiceError("bad_key")
+    if r.status_code in (500, 502, 503, 504):
+        raise ServiceError("busy", _error_message(r))  # e.g. Gemini's "high demand": this model, not the request
     if r.status_code >= 400:
         raise ServiceError(f"http_{r.status_code}", _error_message(r))
     try:
@@ -220,7 +246,7 @@ def chat_json(chain: list[Provider], system: str, messages: list[dict], schema: 
     last = ServiceError("bad_response")
     for p in chain:
         give_up_provider = False
-        for model in p.models:
+        for model in _ordered(p):
             waited = False
             strict_modes = [True, False]
             while strict_modes:
@@ -229,6 +255,10 @@ def chat_json(chain: list[Provider], system: str, messages: list[dict], schema: 
                 try:
                     raw = _post_chat(p, model, [{"role": "system", "content": sys_msg}, *messages], schema, strict, timeout, effort)
                     return schema.model_validate_json(_extract_json(raw)), f"{p.name} · {model}"
+                except requests.Timeout:
+                    last = ServiceError("busy", "timed out")
+                    _cool(p, model)
+                    break  # an overloaded model can hang: try the next one rather than wait again
                 except requests.RequestException:
                     last, give_up_provider = ServiceError("network"), True
                     break
@@ -237,6 +267,9 @@ def chat_json(chain: list[Provider], system: str, messages: list[dict], schema: 
                     if str(exc) == "bad_key":
                         give_up_provider = True
                         break
+                    if str(exc) == "busy":
+                        _cool(p, model)
+                        break  # the other JSON mode would meet the same overloaded model
                     if str(exc) == "rate_limited":
                         wait = float(exc.detail or 0)
                         if not waited and 0 < wait <= max_wait:  # a short pause beats a weaker model

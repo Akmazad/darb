@@ -47,6 +47,11 @@ TURN = {
     "feedback": {"ok": True, "corrected": "", "note": ""}, "completed_missions": [1],
     "suggestions": [{"arabic": "شُكْرًا", "translation": "Thanks"}], "new_words": [], "scene_finished": False,
 }
+@pytest.fixture(autouse=True)
+def no_cooldowns(monkeypatch):
+    monkeypatch.setattr(llm, "_cooling", {})  # one test's "overloaded" model must not leak into the next
+
+
 CHAIN = [llm.Provider("Groq", llm.GROQ_BASE, "k", ["m1", "m2"])]
 
 
@@ -151,7 +156,7 @@ def test_model_picking():
     assert llm.pick_groq_models([]) == llm.GROQ_CHAT_MODELS
     picked = llm.pick_gemini_models(["models/gemini-2.5-flash", "models/gemini-3.6-flash", "models/gemini-3.6-flash-lite",
                                      "models/gemini-3.6-flash-image"])
-    assert picked[0] == "gemini-3.6-flash"
+    assert picked == ["gemini-3.6-flash", "gemini-2.5-flash", "gemini-3.6-flash-lite"]  # Lite only as the last resort
 
 
 # ---------------------------------------------------------------- coach & scenes
@@ -615,3 +620,47 @@ def test_role_checks_use_their_own_model():
     assert out[0].models == ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"] and out[1] is chain[1]
     assert llm.suggest_chain(chain)[0].models == ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
     assert chain[0].models == ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]  # the conversation's own order is untouched
+
+
+def test_overloaded_model_is_skipped_at_once(monkeypatch):
+    """Live: Gemini answered 503 "high demand" or hung for minutes. Skip to the next model, don't retry the same one."""
+    seen = []
+
+    def post(p, model, messages, schema, strict, timeout, effort="low"):
+        seen.append((model, strict))
+        if model == "m1":
+            raise llm.ServiceError("busy", "high demand")
+        if model == "m2":
+            raise llm.requests.ReadTimeout()
+        return json.dumps({"arabic": "x", "translation": "y"})
+
+    monkeypatch.setattr(llm, "_post_chat", post)
+    out, engine = llm.chat_json([llm.Provider("Gemini", llm.GEMINI_BASE, "k", ["m1", "m2", "m3"])], "s", [], coach.Suggestion)
+    assert seen == [("m1", True), ("m2", True), ("m3", True)] and engine == "Gemini · m3"
+
+
+def test_gemini_requests_are_quick(monkeypatch):
+    sent = []
+    monkeypatch.setattr(llm.requests, "post", lambda url, headers, json, timeout: sent.append((json, timeout)) or FakeResponse(
+        status=503, payload={"error": {"message": "high demand"}}))
+    with pytest.raises(llm.ServiceError) as err:
+        llm.chat_json([llm.Provider("Gemini", llm.GEMINI_BASE, "k", ["gemini-x"])], "s", [], coach.Suggestion, effort="medium")
+    assert str(err.value) == "busy" and len(sent) == 1
+    assert sent[0][0]["reasoning_effort"] == "low" and sent[0][1] == llm.GEMINI_TIMEOUT
+
+
+def test_an_overloaded_model_is_skipped_for_a_while(monkeypatch):
+    monkeypatch.setattr(llm, "_cooling", {})
+    seen = []
+
+    def post(p, model, messages, schema, strict, timeout, effort="low"):
+        seen.append(model)
+        if model == "m1":
+            raise llm.ServiceError("busy", "high demand")
+        return json.dumps({"arabic": "x", "translation": "y"})
+
+    monkeypatch.setattr(llm, "_post_chat", post)
+    chain = [llm.Provider("Gemini", llm.GEMINI_BASE, "k", ["m1", "m2"])]
+    llm.chat_json(chain, "s", [], coach.Suggestion)
+    llm.chat_json(chain, "s", [], coach.Suggestion)
+    assert seen == ["m1", "m2", "m2"]  # the second turn goes straight to the model that answers
