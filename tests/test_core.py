@@ -391,6 +391,11 @@ def test_prompt_states_who_is_who():
 
 # ---------------------------------------------------------------- the learner's suggested lines
 
+def all_learner(messages):
+    lines = messages[-1]["content"].splitlines()
+    return coach.RoleCheck.model_validate({"items": [{"n": i, "whose": "learner"} for i in range(1, len(lines) + 1)]})
+
+
 SCREENSHOT_SUGGESTIONS = [  # offered to the lecturer in "A student disputes a mark": all three were the student's lines
     "يَا دُكْتُور، هَلْ يُمْكِنُكَ شَرْحُ كَيْفِيَّةِ تَصْنِيفِ إِجَابَتِي لِهَذَا السُّؤَالِ؟",
     "يَا دُكْتُور، مَا هِيَ النِّقَاطُ الَّتِي فَقَدْتُهَا فِي هَذَا السُّؤَالِ؟",
@@ -450,6 +455,8 @@ def test_suggest_retries_once_and_drops_the_other_persons_lines(monkeypatch):
     calls = []
 
     def fake(chain, system, messages, schema, timeout=45.0, max_wait=llm.MAX_WAIT, effort="low"):
+        if schema is coach.RoleCheck:
+            return all_learner(messages), "f"
         calls.append((system, max_wait))
         lines = SCREENSHOT_SUGGESTIONS if len(calls) == 1 else [SCREENSHOT_SUGGESTIONS[0], "أَيْنَ الخَطَأُ فِي رَأْيِكَ؟",
                                                                  "سَأُرَاجِعُ الوَرَقَةَ مَرَّةً أُخْرَى"]
@@ -486,6 +493,8 @@ def test_turns_and_suggestions_ask_for_more_reasoning(monkeypatch):
     seen = []
 
     def fake(chain, system, messages, schema, **kw):
+        if schema is coach.RoleCheck:
+            return all_learner(messages), "f"
         seen.append((schema, kw.get("effort")))
         if schema is coach.NextLines:
             return schema.model_validate({"suggestions": [{"arabic": "شُكْرًا", "translation": "x"}]}), "f"
@@ -508,6 +517,8 @@ def test_suggestions_fit_the_learners_level_and_get_diacritics(monkeypatch):
     calls = []
 
     def fake(chain, system, messages, schema, **kw):
+        if schema is coach.RoleCheck:
+            return all_learner(messages), "f"
         calls.append(system)
         a = ["أي سؤال تقصد", "سأراجع الورقة"] if len(calls) == 1 else ["أَيُّ سُؤَالٍ تَقْصِدُ؟", "سَأُرَاجِعُ الوَرَقَةَ"]
         return schema.model_validate({"suggestions": [{"arabic": x, "translation": "x"} for x in a]}), "f"
@@ -523,3 +534,84 @@ def test_reasoning_effort_reaches_the_request(monkeypatch):
         payload={"choices": [{"message": {"content": '{"arabic": "x", "translation": "y"}'}}]}))
     llm.chat_json([llm.Provider("Groq", llm.GROQ_BASE, "k", ["openai/gpt-oss-120b"])], "sys", [], coach.Suggestion, effort="medium")
     assert sent[0]["reasoning_effort"] == "medium" and sent[0]["temperature"] == 0.4
+
+
+# ---------------------------------------------------------------- whose part is it? (learner-built situations)
+
+LATE = dict(title="Discuss late project", title_ar="t", place="Lecturer's office", role="a student in your course",
+            situation="You are in your office, and a student is standing in front of you. You need to tell him his project "
+                      "is late and discuss what happens next.",
+            missions=["Explain the project is late.", "Ask for a short extension.", "Agree on the new deadline."],
+            phrases=[("المشروع متأخر.", "The project is late."), ("هل يمكنني تسليمه غداً؟", "Can I submit it tomorrow?"),
+                     ("متى الموعد النهائي الجديد؟", "When is the new deadline?"), ("شكراً لفهمك.", "Thank you for your understanding.")],
+            category="teaching", level=2, formal_title="none", stance="You are a student.", learner_role="your lecturer")
+STUDENT_SIDE = ("extension", "submit it tomorrow", "more time", "another day")
+
+
+def role_fake(calls):
+    def fake(chain, system, messages, schema, **kw):
+        calls.append(schema)
+        if schema is coach.RoleCheck:
+            lines = messages[-1]["content"].splitlines()
+            return coach.RoleCheck.model_validate({"items": [
+                {"n": i, "whose": "other" if any(w in ln for w in STUDENT_SIDE) else "learner"}
+                for i, ln in enumerate(lines, 1)]}), "f"
+        if schema is coach.LearnerSide:
+            return schema.model_validate({"missions": ["Tell him the project is late", "Ask why it was late",
+                                                       "Agree on the new deadline"],
+                                          "phrases": [{"arabic": "لِمَاذَا تَأَخَّرْتَ؟", "translation": "Why were you late?"},
+                                                      {"arabic": "سَلِّمْهُ يَوْمَ الأَحَدِ", "translation": "Hand it in on Sunday"},
+                                                      {"arabic": "المَشْرُوعُ مُتَأَخِّرٌ", "translation": "The project is late"}]}), "f"
+        if schema is coach.NextLines:  # the screenshot: the student's lines, offered to the lecturer
+            n = sum(1 for c in calls if c is coach.NextLines)
+            lines = [("أَنَا أُرِيدُ زَمَنًا أَكْثَرَ", "I want more time"), ("أَنَا أُرِيدُ يَوْمًا آخَرَ", "I want another day")] \
+                if n == 1 else [("لِمَاذَا تَأَخَّرْتَ؟", "Why were you late?"), ("سَلِّمْهُ يَوْمَ الأَحَدِ", "Hand it in on Sunday")]
+            return schema.model_validate({"suggestions": [{"arabic": a, "translation": t} for a, t in lines]}), "f"
+        raise AssertionError(schema)
+    return fake
+
+
+def test_the_screenshot_situation_is_repaired(monkeypatch):
+    calls = []
+    monkeypatch.setattr(llm, "chat_json", role_fake(calls))
+    prof = coach.Profile(name="Sam", role="faculty")
+    scene = make_scene("custom_late", "faculty", **LATE)
+    assert not scene.checked
+    fixed = coach.repair_scene([], scene, prof)
+    assert fixed.checked and "Ask for a short extension." not in fixed.missions and "Ask why it was late" in fixed.missions
+    assert all("tomorrow" not in e for _, e in fixed.phrases) and len(fixed.phrases) == 3
+    assert calls == [coach.RoleCheck, coach.LearnerSide, coach.RoleCheck]
+    # a situation that is already right is only checked, not rewritten
+    calls.clear()
+    again = coach.repair_scene([], fixed, prof)
+    assert again.missions == fixed.missions and calls == [coach.RoleCheck]
+
+
+def test_suggestions_that_mean_the_other_persons_part_are_dropped(monkeypatch):
+    calls = []
+    monkeypatch.setattr(llm, "chat_json", role_fake(calls))
+    scene, prof = make_scene("custom_late", "faculty", **LATE), coach.Profile(name="Sam", role="faculty")
+    s = coach.Session(scene.id)
+    s.lines += [coach.Line("them", "السَّلَامُ عَلَيْكُمْ يَا دُكْتُور"), coach.Line("you", "مَشْرُوعُكَ مُتَأَخِّرٌ"),
+                coach.Line("them", "نَعَمْ، عِنْدِي عِلْمٌ بِأَنَّهُ مُتَأَخِّرٌ")]
+    out = coach.suggest([], scene, prof, s)
+    assert [x.translation for x in out] == ["Why were you late?", "Hand it in on Sunday"]
+    assert calls.count(coach.NextLines) == 2
+
+
+def test_role_check_prompt_names_both_sides_for_every_role():
+    for role in ("student", "faculty"):
+        prof = coach.Profile(name="Sam", role=role)
+        for scene in [*SCENES, make_scene("custom_late", role, **LATE)]:
+            system, msgs = coach.roles_prompt(scene, prof, ["a", "b"])
+            assert coach.learner_self(prof) in system and scene.role in system and scene.situation in system
+            assert msgs[0]["content"] == "1. a\n2. b"
+
+
+def test_role_checks_use_their_own_model():
+    chain = [llm.Provider("Groq", llm.GROQ_BASE, "k", ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]),
+             llm.Provider("Gemini", llm.GEMINI_BASE, "g", ["gemini-flash-latest"])]
+    out = llm.check_chain(chain)
+    assert out[0].models == ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"] and out[1] is chain[1]
+    assert llm.suggest_chain(chain)[0].models == ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
+    assert chain[0].models == ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]  # the conversation's own order is untouched

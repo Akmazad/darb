@@ -64,12 +64,20 @@ Darb is designed for Challenge 3 of the Imam Mohammad Ibn Saud Islamic Universit
 | Saudi Arabic voice | Groq `canopylabs/orpheus-arabic-saudi` | Free tier |
 | Backup model (optional) | Google Gemini Flash via AI Studio | Free tier |
 
-Groq's free tier gives each key about 8,000 tokens a minute on `gpt-oss-120b`, and a conversation turn uses about
-3,000 to 5,000, including the suggested replies. That is plenty for one learner, but a public deployment shared by several people at once will hit it. When Groq
-asks Darb to wait 30 seconds or less, Darb waits for the better model (suggested replies never wait: they
-move straight to the next model, or are skipped). Beyond that it moves to the next model, then to
-Gemini. **For a public deployment, add a free `GEMINI_API_KEY` as well.** If the voice model is
-unavailable, the browser's own Arabic voice reads the reply.
+Groq's free tier limits each key, per model, to about 8,000 tokens a minute and (at the time of writing) 100 requests
+a day. Darb spreads each turn over three models so that the conversation's model is spent only on the conversation:
+
+| Job | Groq model | Requests per turn |
+|---|---|---|
+| The other person's reply, feedback, missions | `openai/gpt-oss-120b` | 1 (2 if it has to be corrected) |
+| Your three suggested replies | `qwen/qwen3.8-27b` | 1 |
+| "Whose line is this?" check on the suggestions | `openai/gpt-oss-20b` | 1 |
+
+That is about 100 turns a day for one key: plenty for one learner, not for a public deployment shared by a class. When
+Groq asks Darb to wait 30 seconds or less, Darb waits for the better model (suggested replies never wait: they move to
+the next model, or are skipped that turn). Beyond that it moves to the next model, then to Gemini. **For a public
+deployment, add a free `GEMINI_API_KEY` as well.** If the voice model is unavailable, the browser's own Arabic voice
+reads the reply.
 
 ## Run it locally
 

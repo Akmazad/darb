@@ -349,11 +349,25 @@ def make_audio(session: coach.Session, scene) -> None:
     st.session_state.audio = {"idx": idx, "wav": wav, "why": why, "code": code}
 
 
+def check_custom(scene, profile: coach.Profile):
+    """A situation saved before its missions were checked (or whose check failed): check it now, once."""
+    try:
+        fixed = coach.repair_scene(chain(), scene, profile)
+    except llm.ServiceError:
+        return scene
+    if fixed is not scene:
+        st.session_state.custom[scene.id] = fixed
+        save_custom()
+    return fixed
+
+
 def take_turn(student_text: str | None, spoken: bool = False) -> None:
     session: coach.Session = st.session_state.session
     scene = get_scene(session.scene_id)
     profile: coach.Profile = st.session_state.profile
     if student_text is None:
+        if session.scene_id in st.session_state.custom and not scene.checked:
+            scene = check_custom(scene, profile)
         session.history.append({"role": "user", "content": coach.OPENING_CUE})
     else:
         coach.add_student_line(session, student_text, spoken)
@@ -584,6 +598,10 @@ def build_custom(profile: coach.Profile) -> None:
                                role=data.role, situation=data.situation, missions=data.missions,
                                phrases=[(p.arabic, p.translation) for p in data.phrases], category=data.category,
                                level=data.level, formal_title=data.formal_title, stance=data.character_brief, learner_role=data.learner_role)
+            try:  # missions and phrases must be the learner's own part, or the suggestions follow them to the other side
+                scene = coach.repair_scene(chain(), scene, profile)
+            except llm.ServiceError:
+                pass  # checked again when the situation opens
         except llm.ServiceError as exc:
             st.session_state.create_error = ERRORS[error_code(exc)]
             return

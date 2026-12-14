@@ -7,7 +7,7 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from core import coach, llm
-from core.scenes import BY_ID, scenes_for
+from core.scenes import BY_ID, make_scene, scenes_for
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = str(ROOT / "streamlit_app.py")
@@ -44,6 +44,17 @@ def fake(monkeypatch):
     def chat_json(chain, system, messages, schema, timeout=45.0, max_wait=llm.MAX_WAIT, effort="low"):
         if state["fail"]:
             raise llm.ServiceError(state["fail"])
+        if schema is coach.RoleCheck:  # everything is the learner's, unless a test says which items are not
+            n = len(messages[-1]["content"].splitlines())
+            other = state.get("other", set())
+            return coach.RoleCheck.model_validate({"items": [
+                {"n": i, "whose": "other" if any(o in ln for o in other) else "learner"}
+                for i, ln in enumerate(messages[-1]["content"].splitlines(), 1)]}), "Groq · fake"
+        if schema is coach.LearnerSide:
+            state["repairs"] = state.get("repairs", 0) + 1
+            return coach.LearnerSide.model_validate({"missions": ["Ask why it was late", "Agree a new deadline"],
+                                                     "phrases": [{"arabic": "لِمَاذَا تَأَخَّرْتَ؟", "translation": "Why were you late?"},
+                                                                 {"arabic": "سَلِّمْهُ يَوْمَ الأَحَدِ", "translation": "Hand it in on Sunday"}]}), "Groq · fake"
         if schema is coach.NextLines:
             state["suggest_calls"] = state.get("suggest_calls", 0) + 1
             return coach.NextLines.model_validate({"learner_is": "the learner", "suggestions": [
@@ -371,3 +382,31 @@ def test_suggestions_come_from_their_own_request_and_failing_it_keeps_the_turn(f
     session = at.session_state["session"]
     assert [ln.speaker for ln in session.lines] == ["them", "you", "them"] and session.suggestions == []
     assert at.session_state["error"] is None
+
+
+def test_old_custom_situation_is_checked_when_it_opens(fake):
+    """A situation saved before the check existed (like the lecturer's late-project one) is repaired on opening."""
+    at = home("faculty")
+    late = make_scene("custom_old", "faculty", title="Discuss late project", title_ar="t", place="Office",
+                      role="a student in your course", situation="A student's project is late.",
+                      missions=["Explain the project is late", "Ask for a short extension", "Agree on the new deadline"],
+                      phrases=[("هل يمكنني تسليمه غدا؟", "Can I submit it tomorrow?")], category="teaching", level=2,
+                      formal_title="none")
+    at.session_state["custom"] = {"custom_old": late}
+    fake["other"] = {"extension", "tomorrow"}
+    at.run()
+    at.button(key="start_custom_old").click().run()
+    ok(at)
+    fixed = at.session_state["custom"]["custom_old"]
+    assert fixed.checked and "Ask for a short extension" not in fixed.missions and fake["repairs"] == 1
+    at.chat_input(key="composer").set_value("مرحبا").run()
+    ok(at)
+    assert fake["repairs"] == 1  # checked once, not on every turn
+
+
+def test_built_situation_is_checked(fake):
+    at = home("faculty")
+    at.text_input(key="c_desc").input("A student of mine handed in his project two weeks late").run()
+    at.button(key="build").click().run()
+    ok(at)
+    assert all(sc.checked for sc in at.session_state["custom"].values())

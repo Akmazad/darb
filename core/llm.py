@@ -26,6 +26,10 @@ GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
 # Tried in order; whatever the account actually exposes wins.
 # gpt-oss-20b was dropped: its Arabic was too poor to teach from (garbled words, wrong vocabulary).
 GROQ_CHAT_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+# Short English checks (whose line is this?) run on a model of their own: Groq's free tier gives each model its own daily
+# request allowance (100 a day per key at the time of writing), so the conversation's model keeps its requests.
+GROQ_CHECK_MODEL = "openai/gpt-oss-20b"
+GROQ_SUGGEST_MODEL = "qwen/qwen3.8-27b"  # the learner's suggested lines: likewise kept off the conversation's model
 MAX_WAIT = 30.0  # seconds worth waiting for the best model when the free tier says "try again in N s"
 GEMINI_CHAT_HINTS = ["flash"]  # picks the newest non-lite "flash" model the key can see
 STT_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo"]
@@ -109,6 +113,20 @@ def pick_gemini_models(available: list[str]) -> list[str]:
 
     flash.sort(key=version, reverse=True)
     return flash[:2] or ["gemini-flash-latest"]
+
+
+def prefer(chain: list[Provider], model: str) -> list[Provider]:
+    """The same providers, with `model` tried first on Groq (each Groq model has its own daily allowance)."""
+    return [Provider(p.name, p.base, p.key, [model, *[m for m in p.models if m != model]])
+            if p.name == "Groq" else p for p in chain]
+
+
+def check_chain(chain: list[Provider]) -> list[Provider]:
+    return prefer(chain, GROQ_CHECK_MODEL)
+
+
+def suggest_chain(chain: list[Provider]) -> list[Provider]:
+    return prefer(chain, GROQ_SUGGEST_MODEL)
 
 
 def providers(groq_key: str = "", gemini_key: str = "") -> list[Provider]:

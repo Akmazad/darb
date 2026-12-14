@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -90,6 +91,23 @@ class NextLines(BaseModel):
     # lecturer who should answer them).
     learner_is: str = Field("", description="A few English words: who will say these lines, e.g. 'Dr Sam, the lecturer'.")
     suggestions: list[Suggestion] = Field(description="Exactly 3 things the learner could say next, in the learner's role.")
+
+
+class RoleItem(BaseModel):
+    n: int
+    whose: Literal["learner", "other"]
+
+
+class RoleCheck(BaseModel):
+    # Who is who, first, then each item. Classifying is an easier job than writing, so this catches what writing missed.
+    learner_is: str = Field("", description="A few English words: who the learner is in this situation.")
+    other_is: str = Field("", description="A few English words: who the other person is.")
+    items: list[RoleItem]
+
+
+class LearnerSide(BaseModel):
+    missions: list[str]
+    phrases: list[Suggestion]
 
 
 class Debrief(BaseModel):
@@ -327,7 +345,7 @@ THE OTHER PERSON: {person.name_en}, {scene.role}. {person.name_en} is the learne
 The situation, written to the learner ("you" = the learner): {scene.situation} Place: {scene.place}.
 How {person.name_en} sees the learner: {scene.learner_role or 'the person they are talking to'}.
 
-The learner's goals still to do:
+The learner's goals still to do (if one of them reads like {person.name_en}'s part rather than the learner's, skip it):
 {chr(10).join(left)}
 
 Write exactly 3 different things the LEARNER could say next, replying to {person.name_en}'s last line and moving towards the next goal, from simplest to most ambitious.
@@ -373,7 +391,8 @@ def suggest(chain: list, scene: Scene, profile: Profile, session: Session) -> li
     good: list[Suggestion] = []
     for _ in range(2):
         system, messages = suggest_prompt(scene, profile, session, rejected)
-        out, _engine = llm.chat_json(chain, system, messages, NextLines, max_wait=0, effort=SUGGEST_EFFORT)
+        out, _engine = llm.chat_json(llm.suggest_chain(chain), system, messages, NextLines, max_wait=0,
+                                     effort=SUGGEST_EFFORT)
         good, bad = [], []
         for sg in out.suggestions:
             text = sg.arabic.strip()
@@ -383,6 +402,13 @@ def suggest(chain: list, scene: Scene, profile: Profile, session: Session) -> li
                 bad.append(text)
             else:
                 good.append(sg)
+        if good:  # the surface check only sees titles and repeats; this one reads the meaning
+            try:
+                whose = whose_lines(chain, scene, profile, [_phrase_item(g.arabic, g.translation) for g in good], max_wait=0)
+                bad += [g.arabic.strip() for g, w in zip(good, whose) if w == "other"]
+                good = [g for g, w in zip(good, whose) if w == "learner"]
+            except llm.ServiceError:
+                pass  # keep what passed the surface check rather than show nothing
         if good and not all(_HARAKAT.search(g.arabic) for g in good) and rejected != ["(no diacritics)"]:
             rejected = ["(no diacritics)"]
             continue
@@ -390,6 +416,76 @@ def suggest(chain: list, scene: Scene, profile: Profile, session: Session) -> li
             break
         rejected = [r for r in rejected if r != "(no diacritics)"] + bad
     return good[:3]
+
+
+# ---------------------------------------------------------------- whose line is it?
+
+
+def roles_prompt(scene: Scene, profile: Profile, items: list[str]) -> tuple[str, list[dict]]:
+    person = scene.person(profile.gender)
+    system = f"""You check a spoken role-play for a learner of Arabic. You decide whose part each item is.
+The situation, written to the learner ("you" = the learner): {scene.situation} Place: {scene.place}.
+THE LEARNER: {learner_self(profile)}. How the other person sees the learner: {scene.learner_role or 'the person they are talking to'}.
+THE OTHER PERSON: {person.name_en}, {scene.role}.
+
+Each numbered item is meant to be a goal or a line for the LEARNER. For each one, decide whose part it really is here:
+- "learner": something the learner would naturally do or say in their own position in this situation.
+- "other": something that belongs to {person.name_en}'s side: their own request, excuse, complaint, apology, question or decision. For example, if the learner is the lecturer and the other person is a student, "Ask for an extension", "I want more time" or "Can I submit it tomorrow?" are the student's, while "Ask why it was late" or "Agree a new deadline" are the lecturer's.
+Greetings, thanks and goodbyes fit either side: "learner".
+Return one entry per item, with its number."""
+    listing = "\n".join(f"{i}. {t}" for i, t in enumerate(items, 1))
+    return system, [{"role": "user", "content": listing}]
+
+
+def whose_lines(chain: list, scene: Scene, profile: Profile, items: list[str], max_wait: float = llm.MAX_WAIT) -> list[str]:
+    """ "learner" or "other" for each item (anything the model leaves out counts as the learner's)."""
+    if not items:
+        return []
+    system, messages = roles_prompt(scene, profile, items)
+    out, _ = llm.chat_json(llm.check_chain(chain), system, messages, RoleCheck, max_wait=max_wait, effort="medium")
+    verdict = {it.n: it.whose for it in out.items}
+    return [verdict.get(i, "learner") for i in range(1, len(items) + 1)]
+
+
+def _phrase_item(arabic: str, english: str) -> str:
+    return f"{strip_harakat(arabic)} ({english})" if english else strip_harakat(arabic)
+
+
+def repair_scene(chain: list, scene: Scene, profile: Profile) -> Scene:
+    """Make sure a learner-built situation's missions and phrases are the learner's own part. Live testing: a lecturer's
+    "late project" situation got the mission "Ask for a short extension" and the phrase "Can I submit it tomorrow?",
+    and the suggested replies followed them onto the student's side."""
+    items = [*scene.missions, *(_phrase_item(a, e) for a, e in scene.phrases)]
+    whose = whose_lines(chain, scene, profile, items)
+    nm = len(scene.missions)
+    bad_m = [m for m, w in zip(scene.missions, whose[:nm]) if w == "other"]
+    bad_p = [p for p, w in zip(scene.phrases, whose[nm:]) if w == "other"]
+    if not bad_m and not bad_p:
+        return replace(scene, checked=True)
+    person = scene.person(profile.gender)
+    form = "feminine" if profile.gender == "f" else "masculine"
+    system = f"""You fix a spoken role-play for a learner of Arabic.
+The situation, written to the learner: {scene.situation}
+THE LEARNER: {learner_self(profile)}. THE OTHER PERSON: {person.name_en}, {scene.role}.
+Some of its missions and phrases were written for the wrong person: they are {person.name_en}'s part, not the learner's.
+Write the situation's missions and phrases again, all from the LEARNER's own position:
+- missions: exactly {nm} short, concrete things the learner must achieve by speaking, in English, each under 10 words, in the order the conversation would go.
+- phrases: exactly 4 useful Arabic phrases the learner would say to {person.name_en} here, with full diacritics, {form} forms, at their level; translation in {profile.native}.
+Keep the good ones as they are."""
+    user = ("Missions now:\n" + "\n".join(f"- {m}{'   <- not the learner part' if m in bad_m else ''}" for m in scene.missions)
+            + "\nPhrases now:\n" + "\n".join(f"- {a} ({e}){'   <- not the learner part' if (a, e) in bad_p else ''}"
+                                               for a, e in scene.phrases))
+    fixed, _ = llm.chat_json(chain, system, [{"role": "user", "content": user}], LearnerSide, effort="medium")
+    new_m = [m.strip() for m in fixed.missions if m.strip()][:3]
+    new_p = [(p.arabic.strip(), p.translation.strip()) for p in fixed.phrases if p.arabic.strip()][:4]
+    whose = whose_lines(chain, scene, profile, [*new_m, *(_phrase_item(a, e) for a, e in new_p)])
+    good_m = [m for m, w in zip(new_m, whose[:len(new_m)]) if w == "learner"]
+    good_p = [p for p, w in zip(new_p, whose[len(new_m):]) if w == "learner"]
+    missions = tuple(good_m) if len(good_m) >= 2 else tuple(m for m in scene.missions if m not in bad_m) or tuple(good_m)
+    phrases = tuple(good_p) if len(good_p) >= 2 else tuple(p for p in scene.phrases if p not in bad_p)
+    if not missions:
+        return scene  # nothing usable: leave it unchecked and try again next time
+    return replace(scene, missions=missions, phrases=phrases, checked=True)
 
 
 def add_student_line(session: Session, text: str, spoken: bool = False) -> None:
@@ -481,8 +577,8 @@ Fields. title, place, role, situation, missions and character_brief are shown to
 - place: where it happens, a few words, like "Dean's office" or "Phone call to the landlord".
 - role: who the other person is, seen from the learner's side, starting with "the", "a" or "your", like "the dean's secretary" or "a student in your course". The other person is always Saudi and the same gender as the learner.
 - situation: one or two sentences in the second person ("You ...") setting the scene, from the learner's point of view.
-- missions: exactly 3 short, concrete things the learner must achieve by speaking, in order, each under 10 words.
-- phrases: exactly 4 useful Arabic phrases the learner could say to the other person, with full diacritics, at their level; translation in {profile.native}. The other person is the same gender as the learner ({gender}), so use {'feminine' if profile.gender == 'f' else 'masculine'} forms when the phrase addresses them, and {'feminine' if profile.gender == 'f' else 'masculine'} forms when the learner speaks about themselves.
+- missions: exactly 3 short, concrete things the learner must achieve by speaking, in order, each under 10 words. They are the LEARNER's own goals in the learner's own position, never the other person's: if the learner is the lecturer and the other person a late student, "Ask why it was late" and "Agree a new deadline" are missions, "Ask for an extension" is not.
+- phrases: exactly 4 useful Arabic phrases the learner (never the other person) would say to the other person in the learner's own position, with full diacritics, at their level; translation in {profile.native}. The other person is the same gender as the learner ({gender}), so use {'feminine' if profile.gender == 'f' else 'masculine'} forms when the phrase addresses them, and {'feminine' if profile.gender == 'f' else 'masculine'} forms when the learner speaks about themselves.
 - category: one of offices, teaching, health, people, daily, around.
 - level: 1 (easy), 2 (everyday) or 3 (challenging) for this learner.
 - character_brief: one or two sentences spoken TO the Saudi character the learner will talk to (the person in `role`, never the learner), starting "You are" + that role: who they are, who came to or contacted whom, and what they want. Always call the learner "the learner", never "your neighbour", "the student" or a name, so it is clear who is who. Example, if the learner is a lecturer and `role` is "a student in your course": "You are a student. The learner, your lecturer, has asked to see you because your project is late; you are worried and want more time."

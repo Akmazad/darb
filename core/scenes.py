@@ -41,6 +41,8 @@ class Scene:
     stance: str = ""
     # Who the learner is in this scene, from the character's side ("the lecturer whose office you came to").
     learner_role: str = ""
+    # A situation a learner described: True once its missions and phrases were checked to be the learner's own part.
+    checked: bool = False
 
     def person(self, gender: str) -> Person:
         return self.female if gender == "f" else self.male
@@ -533,7 +535,7 @@ _NO_TITLE = re.compile(r"\b(student|classmate|pupil|child|son|daughter|neighbou?
 
 def make_scene(scene_id: str, audience: str, *, title: str, title_ar: str, place: str, role: str, situation: str,
                missions: list[str], phrases: list[tuple[str, str]], category: str, level: int, formal_title: str,
-               stance: str = "", learner_role: str = "") -> Scene:
+               stance: str = "", learner_role: str = "", checked: bool = False) -> Scene:
     """Build a Scene from model output, clamping anything out of range."""
     missions = tuple(m.strip() for m in missions if m.strip())[:3]
     if not missions:
@@ -548,5 +550,5 @@ def make_scene(scene_id: str, audience: str, *, title: str, title_ar: str, place
         title.strip()[:60] or "Your situation", title_ar.strip()[:60], place.strip()[:80], role[:80], situation.strip()[:400],
         missions, clean, CAST["m"][pick % len(CAST["m"])], CAST["f"][pick % len(CAST["f"])],
         NONE if _NO_TITLE.search(role) else _PREFIX.get(formal_title.strip().lower(), NONE), stance.strip()[:400],
-        learner_role.strip()[:120],
+        learner_role.strip()[:120], checked,
     )
