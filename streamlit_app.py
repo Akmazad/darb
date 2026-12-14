@@ -372,6 +372,11 @@ def take_turn(student_text: str | None, spoken: bool = False) -> None:
     coach.apply_turn(session, turn, scene)
     session.engine = engine
     st.session_state.error = None
+    if not session.finished:
+        try:  # a separate, learner-side request; the turn stands even if this fails
+            session.suggestions = coach.suggest(chain(), scene, profile, session)
+        except llm.ServiceError:
+            session.suggestions = []
     make_audio(session, scene)
 
 

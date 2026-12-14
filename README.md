@@ -45,7 +45,8 @@ While you talk:
 - **Quiet corrections in your own language.** Every line you say gets a corrected version and a one-line tip in
   English, French, Urdu, Indonesian, Turkish and 9 other languages.
 - **You hear the reply.** The character answers in a Saudi Arabic voice, with optional transliteration and translation.
-- **You're never stuck.** Three suggested replies are one tap away.
+- **You're never stuck.** Three suggested replies are one tap away. A separate request writes them from your side of
+  the situation, so a lecturer is offered a lecturer's lines, never the student's.
 - **Gender-correct Arabic.** You choose how you want to be addressed. Every verb and pronoun follows that choice, and you
   talk with someone of the same gender, as in Saudi university offices and sections. Faculty are addressed as دُكْتُور / دُكْتُورَة.
 - **A review at the end.** You get scores for task, accuracy, vocabulary and fluency, what went well, what to work on
@@ -64,8 +65,9 @@ Darb is designed for Challenge 3 of the Imam Mohammad Ibn Saud Islamic Universit
 | Backup model (optional) | Google Gemini Flash via AI Studio | Free tier |
 
 Groq's free tier gives each key about 8,000 tokens a minute on `gpt-oss-120b`, and a conversation turn uses 2,500 to
-3,500. That is plenty for one learner, but a public deployment shared by several people at once will hit it. When Groq
-asks Darb to wait 30 seconds or less, Darb waits for the better model. Beyond that it moves to the next model, then to
+3,500, plus about 1,000 for the suggested replies. That is plenty for one learner, but a public deployment shared by several people at once will hit it. When Groq
+asks Darb to wait 30 seconds or less, Darb waits for the better model (suggested replies never wait: they
+move straight to the next model, or are skipped). Beyond that it moves to the next model, then to
 Gemini. **For a public deployment, add a free `GEMINI_API_KEY` as well.** If the voice model is
 unavailable, the browser's own Arabic voice reads the reply.
 

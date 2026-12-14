@@ -5,7 +5,7 @@ import wave
 import pytest
 
 from core import coach, llm
-from core.scenes import BY_ID, CATEGORIES, SCENES, phrase, scenes_for
+from core.scenes import BY_ID, CATEGORIES, SCENES, make_scene, phrase, scenes_for
 
 
 # ---------------------------------------------------------------- helpers
@@ -302,7 +302,9 @@ def test_long_rate_limit_moves_on(monkeypatch):
 def test_prompt_rules_from_live_testing():
     p = coach.Profile(name="Lina", role="faculty", gender="f")
     prompt = coach.system_prompt(BY_ID["phone_exam"], p)
-    assert "Arabic letters" in prompt and "never yours" in prompt and "feminine singular" in prompt
+    assert "Arabic letters" in prompt and "suggestions" not in prompt  # the character no longer writes the learner's lines
+    sp, _ = coach.suggest_prompt(BY_ID["phone_exam"], p, coach.Session("phone_exam"))
+    assert "Arabic letters" in sp and "Feminine singular" in sp
     assert "a visitor, a student or a peer never says them" in prompt
 
 
@@ -385,3 +387,81 @@ def test_prompt_states_who_is_who():
     assert prompt.startswith("WHO IS WHO") and "The LEARNER is Dr Sam, your lecturer, whose office you came to" in prompt
     schema = llm._strict_schema(coach.Turn)
     assert list(schema["properties"])[:3] == ["you_are", "learner_is", "reply"]
+
+
+# ---------------------------------------------------------------- the learner's suggested lines
+
+SCREENSHOT_SUGGESTIONS = [  # offered to the lecturer in "A student disputes a mark": all three were the student's lines
+    "يَا دُكْتُور، هَلْ يُمْكِنُكَ شَرْحُ كَيْفِيَّةِ تَصْنِيفِ إِجَابَتِي لِهَذَا السُّؤَالِ؟",
+    "يَا دُكْتُور، مَا هِيَ النِّقَاطُ الَّتِي فَقَدْتُهَا فِي هَذَا السُّؤَالِ؟",
+    "يَا دُكْتُور، هَلْ يُمْكِنُنَا إِجْرَاءُ مُنَاقَشَةٍ لِلتَّصْحِيحِ وَتَحْسِينِ الدَّرَجَةِ؟",
+]
+
+
+def _grade_session():
+    s = coach.Session("grade")
+    s.lines.append(coach.Line("them", "سَلَامٌ عَلَيْكُمْ يَا دُكْتُور، جِئْتُ لِأُعْلِنَ أَنِّي غَيْرُ رَاضٍ عَنِ الدَّرَجَةِ."))
+    s.lines.append(coach.Line("you", "ما هو السؤال الذي لم تكن راضيا عن درجته؟"))
+    s.lines.append(coach.Line("them", "السُّؤَالُ الرَّابِعُ فِي وَرَقَةِ الامْتِحَانِ هُوَ الَّذِي لَمْ أَرْضَ عَنِ الدَّرَجَةِ."))
+    return s
+
+
+def test_character_turn_no_longer_writes_suggestions():
+    assert "suggestions" not in coach.Turn.model_fields
+
+
+def test_screenshot_suggestions_are_caught_as_the_students_lines():
+    scene, prof, s = BY_ID["grade"], coach.Profile(name="Sam", role="faculty"), _grade_session()
+    assert all(coach.wrong_side(x, scene, prof, s) for x in SCREENSHOT_SUGGESTIONS)
+    for fine in ["أَيُّ سُؤَالٍ تَقْصِدُ؟", "الإِجَابَةُ نَاقِصَةٌ هُنَا", "سَأُرَاجِعُ الوَرَقَةَ مَرَّةً أُخْرَى",
+                 "أَنَا الدُّكْتُورُ سَام، تَفَضَّلْ بِالجُلُوسِ"]:
+        assert not coach.wrong_side(fine, scene, prof, s), fine
+    # repeating the other person's own line is theirs, not the learner's
+    assert coach.wrong_side("السُّؤَالُ الرَّابِعُ فِي وَرَقَةِ الامْتِحَانِ لَمْ أَرْضَ عَنِ الدَّرَجَةِ", scene, prof, s)
+    # a doctor colleague may be called doctor
+    doc = make_scene("custom_x", "faculty", title="t", title_ar="t", place="p", role="a colleague", situation="s",
+                     missions=["a"], phrases=[], category="people", level=2, formal_title="doctor")
+    assert not coach.wrong_side("يَا دُكْتُور، أَهْلًا بِكَ", doc, prof, coach.Session("custom_x"))
+
+
+def test_suggestion_prompt_is_from_the_learners_side_in_every_situation():
+    custom = make_scene("custom_y", "student", title="Ask a neighbour to be quiet", title_ar="t", place="Dorm",
+                        role="your neighbour", situation="Your neighbour plays loud music at night.",
+                        missions=["Greet", "Ask for quiet", "Agree a time"], phrases=[], category="people", level=2,
+                        formal_title="none", stance="You are the neighbour. The learner knocks on your door.",
+                        learner_role="your neighbour from the next room")
+    for scene in [*SCENES, custom]:
+        for role in ("student", "faculty"):
+            if not (scene.for_role(role) or scene is custom):
+                continue
+            for g in ("m", "f"):
+                prof = coach.Profile(name="Sam", role=role, gender=g)
+                other = scene.person(g).name_en
+                system, msgs = coach.suggest_prompt(scene, prof, coach.Session(scene.id))
+                assert system.startswith("You help a learner") and "You do not play anyone" in system
+                assert f"never write {other}'s lines" in system and scene.situation in system
+                assert coach.learner_self(prof) in system and scene.role in system
+                assert ("Dr Sam" in system) == (role == "faculty")
+                assert f"What could the learner say next to {other}?" in msgs[0]["content"]
+
+
+def test_suggest_retries_once_and_drops_the_other_persons_lines(monkeypatch):
+    scene, prof, s = BY_ID["grade"], coach.Profile(name="Sam", role="faculty"), _grade_session()
+    calls = []
+
+    def fake(chain, system, messages, schema, timeout=45.0, max_wait=llm.MAX_WAIT):
+        calls.append((system, max_wait))
+        lines = SCREENSHOT_SUGGESTIONS if len(calls) == 1 else [SCREENSHOT_SUGGESTIONS[0], "أَيْنَ الخَطَأُ فِي رَأْيِكَ؟",
+                                                                 "سَأُرَاجِعُ الوَرَقَةَ مَرَّةً أُخْرَى"]
+        return schema.model_validate({"learner_is": "Dr Sam", "suggestions": [{"arabic": a, "translation": "x"} for a in lines]}), "f"
+
+    monkeypatch.setattr(llm, "chat_json", fake)
+    out = coach.suggest([], scene, prof, s)
+    assert [x.arabic for x in out] == ["أَيْنَ الخَطَأُ فِي رَأْيِكَ؟", "سَأُرَاجِعُ الوَرَقَةَ مَرَّةً أُخْرَى"]
+    assert len(calls) == 2 and "CORRECTION" in calls[1][0] and SCREENSHOT_SUGGESTIONS[1] in calls[1][0]
+    assert calls[0][1] == 0  # never holds up the conversation waiting out a rate limit
+
+
+def test_debrief_phrases_are_the_learners():
+    system, msgs = coach.debrief_prompt(BY_ID["grade"], coach.Profile(name="Sam", role="faculty"), _grade_session())
+    assert "LEARNER would say in their own role" in system and "Dr Sam" in msgs[0]["content"]

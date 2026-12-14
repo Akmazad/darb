@@ -41,9 +41,13 @@ def fake(monkeypatch):
     st.cache_data.clear()
     monkeypatch.setattr(llm, "providers", lambda g="", m="": FAKE_CHAIN)
 
-    def chat_json(chain, system, messages, schema, timeout=45.0):
+    def chat_json(chain, system, messages, schema, timeout=45.0, max_wait=llm.MAX_WAIT):
         if state["fail"]:
             raise llm.ServiceError(state["fail"])
+        if schema is coach.NextLines:
+            state["suggest_calls"] = state.get("suggest_calls", 0) + 1
+            return coach.NextLines.model_validate({"learner_is": "the learner", "suggestions": [
+                {"arabic": "شُكْرًا", "translation": "Thanks"}, {"arabic": "مِنْ فَضْلِكَ", "translation": "Please"}]}), "Groq · fake"
         if schema is coach.CustomScene:
             return coach.CustomScene.model_validate({
                 "title": "Ask for a travel grant", "title_ar": "مِنْحَةُ سَفَرٍ", "place": "Dean's office",
@@ -347,3 +351,23 @@ def test_damaged_saved_data_still_signs_in(fake):
     p = at.session_state["profile"]
     assert (p.level, p.gender, p.native, p.role) == ("starter", "m", "English", "")
     assert at.session_state["custom"] == {}
+
+
+def test_suggestions_come_from_their_own_request_and_failing_it_keeps_the_turn(fake, monkeypatch):
+    at = home("student")
+    at.button(key="start_clinic").click().run()
+    ok(at)
+    assert fake["suggest_calls"] == 1 and len(at.session_state["session"].suggestions) == 2
+    real = llm.chat_json
+
+    def no_suggestions(chain, system, messages, schema, **kw):
+        if schema is coach.NextLines:
+            raise llm.ServiceError("rate_limited", "20")
+        return real(chain, system, messages, schema, **kw)
+
+    monkeypatch.setattr(llm, "chat_json", no_suggestions)
+    at.chat_input(key="composer").set_value("مرحبا").run()
+    ok(at)
+    session = at.session_state["session"]
+    assert [ln.speaker for ln in session.lines] == ["them", "you", "them"] and session.suggestions == []
+    assert at.session_state["error"] is None

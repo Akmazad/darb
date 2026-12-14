@@ -185,10 +185,12 @@ def _post_chat(p: Provider, model: str, messages: list[dict], schema: type[BaseM
         raise ServiceError("bad_response") from exc
 
 
-def chat_json(chain: list[Provider], system: str, messages: list[dict], schema: type[T], timeout: float = 45.0) -> tuple[T, str]:
+def chat_json(chain: list[Provider], system: str, messages: list[dict], schema: type[T], timeout: float = 45.0,
+              max_wait: float = MAX_WAIT) -> tuple[T, str]:
     """Ask for a reply matching `schema`. Walks providers/models until one succeeds.
 
-    Returns (parsed object, "provider · model").
+    Returns (parsed object, "provider · model"). On a rate limit it waits up to `max_wait` seconds once for the same
+    model before trying the next one.
     """
     if not chain:
         raise ServiceError("no_key")
@@ -218,7 +220,7 @@ def chat_json(chain: list[Provider], system: str, messages: list[dict], schema: 
                         break
                     if str(exc) == "rate_limited":
                         wait = float(exc.detail or 0)
-                        if not waited and 0 < wait <= MAX_WAIT:  # a short pause beats a weaker model
+                        if not waited and 0 < wait <= max_wait:  # a short pause beats a weaker model
                             waited = True
                             time.sleep(wait + 0.3)
                             continue

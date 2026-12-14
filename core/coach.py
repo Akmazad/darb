@@ -77,10 +77,16 @@ class Turn(BaseModel):
     reply_transliteration: str
     feedback: Feedback
     completed_missions: list[int]
-    suggestions: list[Suggestion] = Field(description="Three things the LEARNER could say next to you, in the "
-                                                      "learner's role, never your own lines.")
     new_words: list[Word]
     scene_finished: bool
+
+
+class NextLines(BaseModel):
+    # Written in a separate request that plays no one, from the learner's side only. Live testing: when the character
+    # wrote them alongside its own reply, it kept suggesting its own side's lines (a student's complaints offered to the
+    # lecturer who should answer them).
+    learner_is: str = Field("", description="A few English words: who will say these lines, e.g. 'Dr Sam, the lecturer'.")
+    suggestions: list[Suggestion] = Field(description="Exactly 3 things the learner could say next, in the learner's role.")
 
 
 class Debrief(BaseModel):
@@ -160,7 +166,7 @@ def system_prompt(scene: Scene, profile: Profile) -> str:
         who = f"{name or 'the student'}, an international student at Imam Mohammad Ibn Saud Islamic University who is learning Arabic"
     courtesy = "; a student speaking to a lecturer stays respectful and says يَا دُكْتُور" if profile.role == "faculty" else ""
     return f"""WHO IS WHO, never mix this up: YOU are {person.name_en} ({scene.role_plain}). The LEARNER is {learner_is(scene, profile)}.
-Your `reply` is always your own words as {person.name_en}. `suggestions` are always the learner's words. If the learner asks you a question, you answer it; you never ask it back.
+Your `reply` is always your own words as {person.name_en}. If the learner asks you a question, you answer it; you never ask it back.
 
 You are {(title + ' ').lstrip()}{person.name_ar} ({person.name_en}). To the learner you are {scene.role}.
 The next two lines are written from the learner's side: there, "you" and "your" mean the learner, not you.
@@ -175,7 +181,7 @@ How you speak in `reply`:
 - Modern Standard Arabic, warm and natural, the way a polite Saudi {scene.role_plain} really talks. A light Saudi courtesy that fits your position is welcome now and then. حَيَّاكَ اللهُ and أَبْشِرْ belong only to a host or someone serving; a visitor, a student or a peer never says them{courtesy}.
 - {level_rule}
 - Write `reply` with full diacritics (tashkeel) on every word, in correct, standard spelling (no stretched letters such as ـ).
-- Write every name in Arabic letters, including the learner's (for example Sam → سَام, Lina → لِينَا). No Latin letters in `reply` or `suggestions`.
+- Write every name in Arabic letters, including the learner's (for example Sam → سَام, Lina → لِينَا). No Latin letters in `reply`.
 - `reply` answers the learner's latest message directly, as your character would: if they ask you something, answer it (invent realistic details, such as a question number or a date, when needed). Never repeat their question back to them.
 - Stay in character at all times. Never say you are an AI, a teacher or a simulation, and never correct the learner's Arabic inside `reply`.
 - Move the situation forward the way it would really go, from your own position and with your own aim: ask for what you would genuinely need to know (an ID, a room number, symptoms, which question they mean...). Do not complete the learner's tasks for them, and never take over the learner's part: if you are the one who came to ask for something, do not offer them help.
@@ -194,7 +200,6 @@ Each learner message reaches you with a label in brackets, such as "(Sam, ..., s
 - note: when ok is false, one short, kind, specific tip in {profile.native} naming the main fix, at most 25 words; when ok is true, a few words of encouragement or an empty string.
 If there is no learner message yet (the opening), use ok=true, corrected="", note="".
 
-`suggestions`: exactly 3 things the learner could say next to you, at their level, with diacritics, each with a translation into {profile.native}. They are the learner's words, spoken from the learner's side of this situation, never yours. When they address you, use {"feminine" if profile.gender == "f" else "masculine"} singular forms, because you are {"a woman" if profile.gender == "f" else "a man"}. Aim them at the next unfinished mission, from simplest to most ambitious.
 `new_words`: up to 3 useful words from your reply, with diacritics, and their meaning in {profile.native}.
 `reply_translation`: your reply translated into {profile.native}. `reply_transliteration`: a simple Latin-letter reading of your reply."""
 
@@ -231,7 +236,7 @@ def apply_turn(session: Session, turn: Turn, scene: Scene) -> None:
     for w in turn.new_words[:3]:
         if w.arabic.strip():
             session.words.setdefault(w.arabic.strip(), w.meaning.strip())
-    session.suggestions = [s for s in turn.suggestions if s.arabic.strip()][:3]
+    session.suggestions = []  # written separately, from the learner's side: see suggest()
     session.finished = session.finished or turn.scene_finished or session.done == valid
 
 
@@ -278,6 +283,88 @@ def generate_turn(chain: list, scene: Scene, profile: Profile, session: Session)
     return turn, engine
 
 
+def learner_self(profile: Profile) -> str:
+    """The learner, described from their own side."""
+    name = profile.name.strip()
+    if profile.role == "faculty":
+        return f"{'Dr ' + name if name else 'A lecturer'}, a non-Arabic-speaking faculty member at the university"
+    return f"{name or 'An international student'}{', an international student' if name else ''} at the university"
+
+
+def suggest_prompt(scene: Scene, profile: Profile, session: Session, rejected: list[str] | None = None) -> tuple[str, list[dict]]:
+    """A request that plays no one: write the learner's next line. The scene text is already written to the learner
+    ("A student comes to your office..."), so nothing has to be turned around, which is where role swaps came from."""
+    person = scene.person(profile.gender)
+    level_name, cefr, level_rule = LEVELS[profile.level]
+    me = learner_self(profile)
+    left = [f"{i}. {m}" for i, m in enumerate(scene.missions, 1) if i not in session.done] or ["(all done: close politely)"]
+    form = "feminine" if profile.gender == "f" else "masculine"
+    system = f"""You help a learner of Arabic during a spoken role-play. You do not play anyone. You write lines for the LEARNER only.
+
+THE LEARNER (who will say your lines): {me}. {"She" if profile.gender == "f" else "He"} is {"a woman" if profile.gender == "f" else "a man"}.
+THE OTHER PERSON: {person.name_en}, {scene.role}. {person.name_en} is the learner's conversation partner; never write {person.name_en}'s lines.
+The situation, written to the learner ("you" = the learner): {scene.situation} Place: {scene.place}.
+How {person.name_en} sees the learner: {scene.learner_role or 'the person they are talking to'}.
+
+The learner's goals still to do:
+{chr(10).join(left)}
+
+Write exactly 3 different things the LEARNER could say next, replying to {person.name_en}'s last line and moving towards the next goal, from simplest to most ambitious.
+- Speak from the learner's own position in this situation. If {person.name_en} came to the learner (to ask, complain or request something), the learner is the one who listens, asks about it, explains, decides or offers a next step: never repeat or continue {person.name_en}'s request, complaint or question as if it were the learner's.
+- Never address the learner, and never use the learner's own name or title: these lines are spoken TO {person.name_en}.
+- Modern Standard Arabic at the learner's level, {level_name} ({cefr}): {level_rule}
+- Full diacritics, correct spelling, names in Arabic letters, no Latin letters.
+- {form.capitalize()} singular forms, both when the learner speaks about themselves and when they address {person.name_en}.
+- translation: into {profile.native}.
+In `learner_is`, first write who will say these lines, in a few English words."""
+    if rejected:
+        system += ("\n\nCORRECTION: these drafts were lines for the other person, not the learner. Do not use them or "
+                   "anything like them:\n" + "\n".join(f"- {r}" for r in rejected))
+    transcript = "\n".join(f"{('LEARNER' if ln.speaker == 'you' else person.name_en.upper())}: {ln.arabic}"
+                            for ln in session.lines[-12:])
+    user = f"Conversation so far:\n{transcript}\n\nWhat could the learner say next to {person.name_en}?"
+    return system, [{"role": "user", "content": user}]
+
+
+_DOCTOR = re.compile(r"دكتور")
+_I_AM = re.compile(r"(?:انا|أنا)\s+(?:ال)?دكتور")
+
+
+def wrong_side(line: str, scene: Scene, profile: Profile, session: Session) -> bool:
+    """A suggestion that belongs to the other person: it calls the learner by the learner's own title, or it mostly
+    repeats what the other person just said."""
+    plain = strip_harakat(line)
+    title = strip_harakat(scene.title_prefix[1 if profile.gender == "f" else 0])
+    if profile.role == "faculty" and "دكتور" not in title and _DOCTOR.search(plain) and not _I_AM.search(plain):
+        return True
+    theirs = next((ln.arabic for ln in reversed(session.lines) if ln.speaker == "them"), "")
+    mine, said = _words(line), _words(theirs)
+    return len(mine) >= 3 and len(mine & said) / len(mine) >= 0.7
+
+
+def suggest(chain: list, scene: Scene, profile: Profile, session: Session) -> list[Suggestion]:
+    """Three next lines for the learner. Secondary to the turn: no long waits, and one corrected retry if the model
+    still writes the other person's lines."""
+    rejected: list[str] = []
+    good: list[Suggestion] = []
+    for _ in range(2):
+        system, messages = suggest_prompt(scene, profile, session, rejected)
+        out, _engine = llm.chat_json(chain, system, messages, NextLines, max_wait=0)
+        good, bad = [], []
+        for sg in out.suggestions:
+            text = sg.arabic.strip()
+            if not text or text in {g.arabic.strip() for g in good}:
+                continue
+            if wrong_side(text, scene, profile, session):
+                bad.append(text)
+            else:
+                good.append(sg)
+        if len(good) >= 2 or not bad:
+            break
+        rejected += bad
+    return good[:3]
+
+
 def add_student_line(session: Session, text: str, spoken: bool = False) -> None:
     session.lines.append(Line("you", text.strip(), spoken=spoken))
     session.history.append({"role": "user", "content": text.strip()})
@@ -300,11 +387,13 @@ def debrief_prompt(scene: Scene, profile: Profile, session: Session) -> tuple[st
         "You are an experienced, encouraging teacher of Arabic as a second language reviewing a role-play a learner just did. "
         f"Write summary, strengths and to_practise in {profile.native}, addressed directly to the learner, plainly and specifically, "
         "quoting their own Arabic where useful. Score each dimension 0-100 relative to their stated level, not to native speakers. "
-        "keep_phrases: 4 to 6 phrases from this scene worth memorising, with full diacritics and a translation. "
+        "keep_phrases: 4 to 6 phrases worth memorising that the LEARNER would say in their own role in this scene (never "
+        "the other person's lines), with full diacritics and a translation. "
         "strengths and to_practise: 2 or 3 items each, one sentence each."
     )
-    who = "faculty member" if profile.role == "faculty" else "international student"
-    user = f"Learner: {who}. Level: {level_name} ({cefr}).\nScene: {scene.title} — {scene.situation}\nMissions:\n{missions}\n\nTranscript:\n{transcript}"
+    who = learner_self(profile)
+    other = f"{scene.person(profile.gender).name_en}, {scene.role}"
+    user = f"Learner: {who}. The other person: {other}. Level: {level_name} ({cefr}).\nScene: {scene.title} — {scene.situation}\nMissions:\n{missions}\n\nTranscript:\n{transcript}"
     return system, [{"role": "user", "content": user}]
 
 
