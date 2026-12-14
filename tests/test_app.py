@@ -41,7 +41,7 @@ def fake(monkeypatch):
     st.cache_data.clear()
     monkeypatch.setattr(llm, "providers", lambda g="", m="": FAKE_CHAIN)
 
-    def chat_json(chain, system, messages, schema, timeout=45.0, max_wait=llm.MAX_WAIT):
+    def chat_json(chain, system, messages, schema, timeout=45.0, max_wait=llm.MAX_WAIT, effort="low"):
         if state["fail"]:
             raise llm.ServiceError(state["fail"])
         if schema is coach.NextLines:

@@ -64,8 +64,8 @@ Darb is designed for Challenge 3 of the Imam Mohammad Ibn Saud Islamic Universit
 | Saudi Arabic voice | Groq `canopylabs/orpheus-arabic-saudi` | Free tier |
 | Backup model (optional) | Google Gemini Flash via AI Studio | Free tier |
 
-Groq's free tier gives each key about 8,000 tokens a minute on `gpt-oss-120b`, and a conversation turn uses 2,500 to
-3,500, plus about 1,000 for the suggested replies. That is plenty for one learner, but a public deployment shared by several people at once will hit it. When Groq
+Groq's free tier gives each key about 8,000 tokens a minute on `gpt-oss-120b`, and a conversation turn uses about
+3,000 to 5,000, including the suggested replies. That is plenty for one learner, but a public deployment shared by several people at once will hit it. When Groq
 asks Darb to wait 30 seconds or less, Darb waits for the better model (suggested replies never wait: they
 move straight to the next model, or are skipped). Beyond that it moves to the next model, then to
 Gemini. **For a public deployment, add a free `GEMINI_API_KEY` as well.** If the voice model is

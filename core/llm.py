@@ -160,9 +160,10 @@ def _extract_json(text: str) -> str:
     return text[start : end + 1] if start != -1 and end > start else text
 
 
-def _post_chat(p: Provider, model: str, messages: list[dict], schema: type[BaseModel], strict: bool, timeout: float) -> str:
+def _post_chat(p: Provider, model: str, messages: list[dict], schema: type[BaseModel], strict: bool, timeout: float,
+               effort: str = "low") -> str:
     # The free tier counts requested tokens against a per-minute budget, so ask only for what a turn needs.
-    body: dict = {"model": model, "messages": messages, "temperature": 0.6, "max_tokens": 2500}
+    body: dict = {"model": model, "messages": messages, "temperature": 0.4, "max_tokens": 2500}
     if strict:
         body["response_format"] = {
             "type": "json_schema",
@@ -171,7 +172,7 @@ def _post_chat(p: Provider, model: str, messages: list[dict], schema: type[BaseM
     else:
         body["response_format"] = {"type": "json_object"}
     if p.name == "Groq" and model.startswith("openai/gpt-oss"):
-        body["reasoning_effort"] = "low"
+        body["reasoning_effort"] = effort
     r = requests.post(f"{p.base}/chat/completions", headers=p.headers, json=body, timeout=timeout)
     if r.status_code == 429:
         raise ServiceError("rate_limited", _retry_after(r))
@@ -186,11 +187,11 @@ def _post_chat(p: Provider, model: str, messages: list[dict], schema: type[BaseM
 
 
 def chat_json(chain: list[Provider], system: str, messages: list[dict], schema: type[T], timeout: float = 45.0,
-              max_wait: float = MAX_WAIT) -> tuple[T, str]:
+              max_wait: float = MAX_WAIT, effort: str = "low") -> tuple[T, str]:
     """Ask for a reply matching `schema`. Walks providers/models until one succeeds.
 
     Returns (parsed object, "provider · model"). On a rate limit it waits up to `max_wait` seconds once for the same
-    model before trying the next one.
+    model before trying the next one. `effort` is the reasoning effort for models that take one.
     """
     if not chain:
         raise ServiceError("no_key")
@@ -208,7 +209,7 @@ def chat_json(chain: list[Provider], system: str, messages: list[dict], schema: 
                 strict = strict_modes[0]  # strict schema first, then JSON mode + schema in prompt
                 sys_msg = system if strict else system + hint
                 try:
-                    raw = _post_chat(p, model, [{"role": "system", "content": sys_msg}, *messages], schema, strict, timeout)
+                    raw = _post_chat(p, model, [{"role": "system", "content": sys_msg}, *messages], schema, strict, timeout, effort)
                     return schema.model_validate_json(_extract_json(raw)), f"{p.name} · {model}"
                 except requests.RequestException:
                     last, give_up_provider = ServiceError("network"), True

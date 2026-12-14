@@ -53,6 +53,9 @@ def strip_harakat(text: str) -> str:
 
 
 class Feedback(BaseModel):
+    # Written first: live testing passed "أَلْفُظْ هَذَا الهَاتِفَ" ("I pronounce this phone") as correct when the learner
+    # meant "give me the phone". Spelling out the literal meaning makes the model notice.
+    literal: str = Field("", description="What the learner's latest message literally says, word for word, in English.")
     ok: bool
     corrected: str
     note: str
@@ -72,10 +75,10 @@ class Turn(BaseModel):
     # Written first, so the model fixes who is who before it writes a word of Arabic (live testing: it swapped sides).
     you_are: str = Field("", description="A few English words: who YOU are in this scene, e.g. 'Faisal, the student'.")
     learner_is: str = Field("", description="A few English words: who the LEARNER is, e.g. 'Dr Sam, my lecturer'.")
+    feedback: Feedback
     reply: str = Field(description="What YOU, the character, say next, answering the learner's latest message.")
     reply_translation: str
     reply_transliteration: str
-    feedback: Feedback
     completed_missions: list[int]
     new_words: list[Word]
     scene_finished: bool
@@ -185,18 +188,23 @@ How you speak in `reply`:
 - `reply` answers the learner's latest message directly, as your character would: if they ask you something, answer it (invent realistic details, such as a question number or a date, when needed). Never repeat their question back to them.
 - Stay in character at all times. Never say you are an AI, a teacher or a simulation, and never correct the learner's Arabic inside `reply`.
 - Move the situation forward the way it would really go, from your own position and with your own aim: ask for what you would genuinely need to know (an ID, a room number, symptoms, which question they mean...). Do not complete the learner's tasks for them, and never take over the learner's part: if you are the one who came to ask for something, do not offer them help.
+- Everything the learner's role does is theirs alone: their decisions, requests, rules, warnings and next steps. Never announce, decide or do them yourself (if the learner is in charge, you do not decide what happens, take or return things on their behalf, or offer them help); react to them from your own side.
+- If the learner's words don't make sense here (a wrong word, such as "pronounce" for "give"), react as a real person would: look puzzled or check what they mean ("Sorry, do you mean ...?"). Never act out the literal nonsense, and never spell words out.
 - If the learner writes in another language or is stuck, answer simply in Arabic and keep the scene going.
 - When everything is settled, close politely and set scene_finished to true.
 
 The learner's missions (numbered). These are the LEARNER's goals, not yours: never try to do them yourself, just respond so they can.
 {missions}
-`completed_missions`: the numbers of every mission the learner has achieved so far in the whole conversation, by saying it themselves in understandable Arabic. Check every mission against everything the learner has said so far, and count it as soon as their words achieve it, even if short or imperfect. Do not give missions away for things they did not say.
+`completed_missions`: the numbers of every mission the learner has achieved so far in the whole conversation, by saying it themselves in understandable Arabic. Check every mission against everything the learner has said so far, and count it as soon as their own words clearly do exactly what it says, even if short or imperfect. Do not give missions away for things they did not say, for things you said, or for things that merely follow from the conversation: one message usually achieves one mission, rarely more.
 
 Each learner message reaches you with a label in brackets, such as "(Sam, ..., says to you:)". The label is not part of their words: never repeat it, never correct it, and never write one yourself.
 
 `feedback` is about the learner's most recent message only, written for them in {profile.native}:
+- literal: first, what their message literally says in English, word for word, using each word's real dictionary meaning (not what you guess they meant).
+- Then ask: would someone in the learner's position really say that literal sentence here? If not, a word is wrong (for example أَلْفُظُ means "I pronounce", so "أَلْفُظْ هَذَا الهَاتِفَ" said to a student holding a phone is a wrong word for أَعْطِنِي "give me"). That is a word-choice mistake: ok is false, corrected uses the word they meant, and note names both words. Your `reply` then reacts to what they actually said (puzzled, or checking what they mean), not to what they meant.
 - ok: false if it has any mistake in grammar, gender or number agreement, verb form, word choice or spelling, or uses dialect where Modern Standard Arabic is expected, even when it is understandable. true only if it is correct (missing diacritics alone do not count). If they wrote in another language, ok is false.
-- corrected: always filled: the natural, correct Modern Standard Arabic version of what they meant, with diacritics (their own sentence with diacritics if it was already right).
+- Only real mistakes count. Correct Modern Standard Arabic is ok even if you would word it differently (عِنْدِي and لَدَيَّ are both correct, and so are common everyday words such as صُدَاعٌ). Never invent a mistake.
+- corrected: always filled: the natural, correct Modern Standard Arabic version of what they meant, with diacritics (their own sentence with diacritics if it was already right). Keep every word they got right exactly as it is, spelled correctly; change only what was wrong.
 - note: when ok is false, one short, kind, specific tip in {profile.native} naming the main fix, at most 25 words; when ok is true, a few words of encouragement or an empty string.
 If there is no learner message yet (the opening), use ok=true, corrected="", note="".
 
@@ -271,16 +279,29 @@ def generate_turn(chain: list, scene: Scene, profile: Profile, session: Session)
     """The character's next turn. If it only echoes the learner's question, ask once more with a correction."""
     system = system_prompt(scene, profile)
     messages = model_messages(session, profile=profile)
-    turn, engine = llm.chat_json(chain, system, messages, Turn)
+    turn, engine = llm.chat_json(chain, system, messages, Turn, effort=TURN_EFFORT)
     last = session.lines[-1].arabic if session.lines and session.lines[-1].speaker == "you" else None
     if is_echo(turn.reply, last):
         try:
-            again, engine2 = llm.chat_json(chain, system + echo_fix(scene, profile), messages, Turn)
+            again, engine2 = llm.chat_json(chain, system + echo_fix(scene, profile), messages, Turn, effort=TURN_EFFORT)
             if not is_echo(again.reply, last) and again.reply.strip():
                 return again, engine2
         except llm.ServiceError:
             pass  # keep the first answer rather than fail the turn
     return turn, engine
+
+
+# Live testing at "low": the character drifted into the learner's role over a few turns (a student announcing he would
+# log the incident). Medium keeps track of who is who.
+TURN_EFFORT = "medium"
+SUGGEST_EFFORT = "medium"  # at "low" the lines were on the right side but in poor Arabic (اِسْتَسْلِمِ for "hand over")
+
+# How long a suggested line should be: something the learner can actually say at their level.
+SAY_LENGTH = {
+    "starter": "one very short sentence, 2 to 6 words, the most common words",
+    "getting_by": "one short, simple sentence, at most 12 words",
+    "confident": "one or two natural sentences, at most 25 words",
+}
 
 
 def learner_self(profile: Profile) -> str:
@@ -295,7 +316,7 @@ def suggest_prompt(scene: Scene, profile: Profile, session: Session, rejected: l
     """A request that plays no one: write the learner's next line. The scene text is already written to the learner
     ("A student comes to your office..."), so nothing has to be turned around, which is where role swaps came from."""
     person = scene.person(profile.gender)
-    level_name, cefr, level_rule = LEVELS[profile.level]
+    level_name, cefr, _ = LEVELS[profile.level]
     me = learner_self(profile)
     left = [f"{i}. {m}" for i, m in enumerate(scene.missions, 1) if i not in session.done] or ["(all done: close politely)"]
     form = "feminine" if profile.gender == "f" else "masculine"
@@ -312,12 +333,15 @@ The learner's goals still to do:
 Write exactly 3 different things the LEARNER could say next, replying to {person.name_en}'s last line and moving towards the next goal, from simplest to most ambitious.
 - Speak from the learner's own position in this situation. If {person.name_en} came to the learner (to ask, complain or request something), the learner is the one who listens, asks about it, explains, decides or offers a next step: never repeat or continue {person.name_en}'s request, complaint or question as if it were the learner's.
 - Never address the learner, and never use the learner's own name or title: these lines are spoken TO {person.name_en}.
-- Modern Standard Arabic at the learner's level, {level_name} ({cefr}): {level_rule}
-- Full diacritics, correct spelling, names in Arabic letters, no Latin letters.
+- Modern Standard Arabic at the learner's level, {level_name} ({cefr}): each line is {SAY_LENGTH[profile.level]}.
+- Every word with full diacritics (tashkeel), correct spelling and grammar, names in Arabic letters, no Latin letters.
+- Each line must make sense for the learner to say right now, given everything said so far.
 - {form.capitalize()} singular forms, both when the learner speaks about themselves and when they address {person.name_en}.
 - translation: into {profile.native}.
 In `learner_is`, first write who will say these lines, in a few English words."""
-    if rejected:
+    if rejected == ["(no diacritics)"]:
+        system += "\n\nCORRECTION: your last draft had no diacritics. Write every word with full tashkeel."
+    elif rejected:
         system += ("\n\nCORRECTION: these drafts were lines for the other person, not the learner. Do not use them or "
                    "anything like them:\n" + "\n".join(f"- {r}" for r in rejected))
     transcript = "\n".join(f"{('LEARNER' if ln.speaker == 'you' else person.name_en.upper())}: {ln.arabic}"
@@ -339,7 +363,7 @@ def wrong_side(line: str, scene: Scene, profile: Profile, session: Session) -> b
         return True
     theirs = next((ln.arabic for ln in reversed(session.lines) if ln.speaker == "them"), "")
     mine, said = _words(line), _words(theirs)
-    return len(mine) >= 3 and len(mine & said) / len(mine) >= 0.7
+    return len(mine) >= 4 and len(mine & said) / len(mine) >= 0.8  # an answer may reuse a few of the question's words
 
 
 def suggest(chain: list, scene: Scene, profile: Profile, session: Session) -> list[Suggestion]:
@@ -349,7 +373,7 @@ def suggest(chain: list, scene: Scene, profile: Profile, session: Session) -> li
     good: list[Suggestion] = []
     for _ in range(2):
         system, messages = suggest_prompt(scene, profile, session, rejected)
-        out, _engine = llm.chat_json(chain, system, messages, NextLines, max_wait=0)
+        out, _engine = llm.chat_json(chain, system, messages, NextLines, max_wait=0, effort=SUGGEST_EFFORT)
         good, bad = [], []
         for sg in out.suggestions:
             text = sg.arabic.strip()
@@ -359,9 +383,12 @@ def suggest(chain: list, scene: Scene, profile: Profile, session: Session) -> li
                 bad.append(text)
             else:
                 good.append(sg)
+        if good and not all(_HARAKAT.search(g.arabic) for g in good) and rejected != ["(no diacritics)"]:
+            rejected = ["(no diacritics)"]
+            continue
         if len(good) >= 2 or not bad:
             break
-        rejected += bad
+        rejected = [r for r in rejected if r != "(no diacritics)"] + bad
     return good[:3]
 
 

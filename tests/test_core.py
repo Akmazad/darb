@@ -59,7 +59,7 @@ def test_strict_schema_is_strict_and_flat():
     assert set(s["required"]) == set(coach.Turn.model_fields)
     assert "$ref" not in json.dumps(s) and "$defs" not in s
     fb = s["properties"]["feedback"]
-    assert fb["additionalProperties"] is False and set(fb["required"]) == {"ok", "corrected", "note"}
+    assert fb["additionalProperties"] is False and set(fb["required"]) == {"literal", "ok", "corrected", "note"}
 
 
 def test_chat_json_strict_success(monkeypatch):
@@ -266,7 +266,7 @@ def test_old_custom_scenes_do_not_assume_the_character_serves():
 def test_short_rate_limit_waits_for_the_best_model(monkeypatch):
     calls, slept = [], []
 
-    def post(p, model, messages, schema, strict, timeout):
+    def post(p, model, messages, schema, strict, timeout, effort="low"):
         calls.append(model)
         if len(calls) == 1:
             raise llm.ServiceError("rate_limited", "2.5")
@@ -284,7 +284,7 @@ def test_short_rate_limit_waits_for_the_best_model(monkeypatch):
 def test_long_rate_limit_moves_on(monkeypatch):
     calls = []
 
-    def post(p, model, messages, schema, strict, timeout):
+    def post(p, model, messages, schema, strict, timeout, effort="low"):
         calls.append(model)
         if model == "best":
             raise llm.ServiceError("rate_limited", "45")
@@ -370,7 +370,7 @@ def test_echo_triggers_one_corrected_retry(monkeypatch):
     coach.add_student_line(s, "أي سؤال تقصد؟")
     systems = []
 
-    def fake(chain, system, messages, schema, timeout=45.0):
+    def fake(chain, system, messages, schema, timeout=45.0, **kw):
         systems.append(system)
         reply = "يَا دُكْتُور، أَيُّ سُؤَالٍ تَقْصِدُ؟" if len(systems) == 1 else "أَقْصِدُ السُّؤَالَ الرَّابِعَ."
         return schema.model_validate({"reply": reply, "reply_translation": "", "reply_transliteration": "",
@@ -386,7 +386,7 @@ def test_prompt_states_who_is_who():
     prompt = coach.system_prompt(BY_ID["grade"], coach.Profile(name="Sam", role="faculty"))
     assert prompt.startswith("WHO IS WHO") and "The LEARNER is Dr Sam, your lecturer, whose office you came to" in prompt
     schema = llm._strict_schema(coach.Turn)
-    assert list(schema["properties"])[:3] == ["you_are", "learner_is", "reply"]
+    assert list(schema["properties"])[:4] == ["you_are", "learner_is", "feedback", "reply"]
 
 
 # ---------------------------------------------------------------- the learner's suggested lines
@@ -449,7 +449,7 @@ def test_suggest_retries_once_and_drops_the_other_persons_lines(monkeypatch):
     scene, prof, s = BY_ID["grade"], coach.Profile(name="Sam", role="faculty"), _grade_session()
     calls = []
 
-    def fake(chain, system, messages, schema, timeout=45.0, max_wait=llm.MAX_WAIT):
+    def fake(chain, system, messages, schema, timeout=45.0, max_wait=llm.MAX_WAIT, effort="low"):
         calls.append((system, max_wait))
         lines = SCREENSHOT_SUGGESTIONS if len(calls) == 1 else [SCREENSHOT_SUGGESTIONS[0], "أَيْنَ الخَطَأُ فِي رَأْيِكَ؟",
                                                                  "سَأُرَاجِعُ الوَرَقَةَ مَرَّةً أُخْرَى"]
@@ -465,3 +465,61 @@ def test_suggest_retries_once_and_drops_the_other_persons_lines(monkeypatch):
 def test_debrief_phrases_are_the_learners():
     system, msgs = coach.debrief_prompt(BY_ID["grade"], coach.Profile(name="Sam", role="faculty"), _grade_session())
     assert "LEARNER would say in their own role" in system and "Dr Sam" in msgs[0]["content"]
+
+
+def test_feedback_reads_the_literal_meaning_first():
+    """Live: "أَلْفُظْ هَذَا الهَاتِفَ" ("I pronounce this phone") passed as correct, and the student spelled the word out."""
+    schema = llm._strict_schema(coach.Turn)
+    assert list(schema["properties"]["feedback"]["properties"])[0] == "literal"
+    prompt = coach.system_prompt(BY_ID["phone_exam"], coach.Profile(name="Sam", role="faculty"))
+    assert "real dictionary meaning" in prompt and "word-choice mistake" in prompt and "never spell words out" in prompt
+    assert "Never invent a mistake" in prompt and "change only what was wrong" in prompt
+
+
+def test_the_learners_actions_stay_the_learners():
+    prompt = coach.system_prompt(BY_ID["phone_exam"], coach.Profile(name="Sam", role="faculty"))
+    assert "Everything the learner's role does is theirs alone" in prompt
+    assert "one message usually achieves one mission" in prompt
+
+
+def test_turns_and_suggestions_ask_for_more_reasoning(monkeypatch):
+    seen = []
+
+    def fake(chain, system, messages, schema, **kw):
+        seen.append((schema, kw.get("effort")))
+        if schema is coach.NextLines:
+            return schema.model_validate({"suggestions": [{"arabic": "شُكْرًا", "translation": "x"}]}), "f"
+        return schema.model_validate({"reply": "أَهْلًا", "reply_translation": "", "reply_transliteration": "",
+                                      "feedback": {"ok": True, "corrected": "", "note": ""}, "completed_missions": [],
+                                      "new_words": [], "scene_finished": False}), "f"
+
+    monkeypatch.setattr(llm, "chat_json", fake)
+    scene, prof, s = BY_ID["grade"], coach.Profile(role="faculty"), _grade_session()
+    coach.generate_turn([], scene, prof, s)
+    coach.suggest([], scene, prof, s)
+    assert seen == [(coach.Turn, "medium"), (coach.NextLines, "medium")]
+
+
+def test_suggestions_fit_the_learners_level_and_get_diacritics(monkeypatch):
+    s = _grade_session()
+    for level, words in [("starter", "2 to 6 words"), ("getting_by", "at most 12 words"), ("confident", "at most 25 words")]:
+        system, _ = coach.suggest_prompt(BY_ID["grade"], coach.Profile(role="faculty", level=level), s)
+        assert words in system
+    calls = []
+
+    def fake(chain, system, messages, schema, **kw):
+        calls.append(system)
+        a = ["أي سؤال تقصد", "سأراجع الورقة"] if len(calls) == 1 else ["أَيُّ سُؤَالٍ تَقْصِدُ؟", "سَأُرَاجِعُ الوَرَقَةَ"]
+        return schema.model_validate({"suggestions": [{"arabic": x, "translation": "x"} for x in a]}), "f"
+
+    monkeypatch.setattr(llm, "chat_json", fake)
+    out = coach.suggest([], BY_ID["grade"], coach.Profile(role="faculty"), s)
+    assert len(calls) == 2 and "no diacritics" in calls[1] and out[0].arabic == "أَيُّ سُؤَالٍ تَقْصِدُ؟"
+
+
+def test_reasoning_effort_reaches_the_request(monkeypatch):
+    sent = []
+    monkeypatch.setattr(llm.requests, "post", lambda url, headers, json, timeout: sent.append(json) or FakeResponse(
+        payload={"choices": [{"message": {"content": '{"arabic": "x", "translation": "y"}'}}]}))
+    llm.chat_json([llm.Provider("Groq", llm.GROQ_BASE, "k", ["openai/gpt-oss-120b"])], "sys", [], coach.Suggestion, effort="medium")
+    assert sent[0]["reasoning_effort"] == "medium" and sent[0]["temperature"] == 0.4
